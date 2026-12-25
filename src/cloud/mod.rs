@@ -62,6 +62,7 @@ impl CreateRequest {
             time_zone: self.time_zone.clone(),
             organizer_note: self.organizer_note.clone(),
             candidates: self.candidates.clone(),
+            deletion_eligible_at: None,
         }
     }
 
@@ -93,6 +94,22 @@ pub struct Event {
     pub time_zone: String,
     pub organizer_note: Option<String>,
     pub candidates: Vec<Candidate>,
+    #[serde(
+        default,
+        deserialize_with = "optional_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deletion_eligible_at: Option<String>,
+}
+
+// An unreadable advisory field must not prevent answering an otherwise valid event.
+fn optional_timestamp<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(input)? {
+        serde_json::Value::String(value) => Some(value),
+        _ => None,
+    })
 }
 
 impl Event {

@@ -16,7 +16,7 @@ web-sys = { version = "=0.3.104", optional = true, features = ["Window", "Docume
 
 anyhow = { version = "1", optional = true }
 argon2 = { version = "=0.6.0", optional = true }
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"], optional = true }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 chrono-tz = { version = "0.10.4", optional = true }
 sha2 = { version = "0.10", optional = true }
 sqlx = { version = "=0.9.0", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite-bundled"], optional = true }
@@ -36,7 +36,7 @@ server = [
   "dioxus/server",
   "dep:anyhow",
   "dep:argon2",
-  "dep:chrono",
+  "chrono/clock",
   "dep:chrono-tz",
   "dep:sha2",
   "dep:sqlx",

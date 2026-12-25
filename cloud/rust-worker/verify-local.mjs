@@ -1,4 +1,5 @@
 import { FixturePool } from "./test/fixtures.mjs";
+import { checkScheduledRejection } from "./test/retention.mjs";
 import { verifyStagingApi } from "./test/staging-api.mjs";
 import { verifyStagingSession } from "./test/staging-session.mjs";
 import { verifyStagingAssets } from "./test/staging-assets.mjs";
@@ -19,6 +20,7 @@ try {
   await verifyDeletedLinks(pool);
   await verifyStagingSession(pool);
   await verifyStagingApi(pool);
+  await checkScheduledRejection(pool);
   await verifyStagingAssets(pool);
   console.log("PASS Rust Worker staging API contract");
 } catch (error) {

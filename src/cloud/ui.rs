@@ -148,6 +148,40 @@ fn SharingNotice() -> Element {
     }
 }
 
+fn deletion_notice(event: &Event) -> Element {
+    let eligible = event
+        .deletion_eligible_at
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+    let Some(eligible) = eligible else {
+        return rsx! {
+            p { class:"field-help sharing-notice",
+                strong { "自動削除の対象日時は不明です。" }
+                "1日1回の自動削除があります。日時が不明でも、無期限に保存されるとは限りません。"
+            }
+        };
+    };
+    let local = eligible.naive_local();
+    let display = local.format("%Y年%-m月%-d日 %H:%M:%S");
+    let offset = eligible.offset();
+    // Creation rejects ambiguous wall times. Candidates and the supplied
+    // deadline are in the same event zone, even across a DST transition.
+    let later_candidate = event.candidates.iter().any(|candidate| {
+        let start = format!("{} {}", candidate.local_date, candidate.local_time);
+        chrono::NaiveDateTime::parse_from_str(&start, "%Y-%m-%d %H:%M")
+            .is_ok_and(|start| start > local)
+    });
+    rsx! {
+        p { class:"field-help sharing-notice",
+            strong { "自動削除の対象：{display}（{event.time_zone}、UTC{offset}）から" }
+            "イベントと回答は1日1回の処理で削除されます。対象日時を過ぎても、処理が済むまでは表示されることがあります。"
+            if later_candidate {
+                strong { "対象日時より後の候補があります。候補日時まで残るとは限りません。" }
+            }
+        }
+    }
+}
+
 #[component]
 fn CloudHeader(on_logout: Option<EventHandler<MouseEvent>>) -> Element {
     let mut help_open = use_signal(|| false);
@@ -305,7 +339,7 @@ fn CreationPage(scope: String) -> Element {
         return rsx! {
             section { class: "creation-form cloud-card",
                 h1 { "送信途中のイベント" }
-                EventDetails { event }
+                EventDetails { event, persisted:false }
                 p { "保存した内容で送信を確かめます。同じ内容を再送しても、イベントは増えません。" }
                 StatusMessage { message: message() }
                 button { class: "primary-button", disabled: busy(), onclick: move |_| submit(saved.clone()),
@@ -407,6 +441,10 @@ pub fn CreateForm(
                     oninput: move |event| zone.set(event.value()), placeholder:"Asia/Tokyo", aria_describedby:"zone-help zone-error" }
                 p { id:"zone-help", class:"field-help", "候補は全員にこのタイムゾーンの時刻で表示します。日本なら Asia/Tokyo です。" }
                 if let Some(error) = &current_errors.time_zone { p { id:"zone-error", class:"field-error", role:"alert", "{error}" } }
+            }
+            p { class:"field-help sharing-notice",
+                "イベントと回答は最後の候補日時から30日（720時間）後に自動削除の対象になります。"
+                strong { "すべての候補が30日以上前なら、作成直後でも次の日次処理で削除されます。" }
             }
             button { class:"primary-button", r#type:"submit", disabled:busy, if busy { "保存しています…" } else { "イベントを作る" } }
         }
@@ -567,11 +605,16 @@ fn ResponseEditor(event: Event) -> Element {
 }
 
 #[component]
-pub fn EventDetails(event: Event, #[props(default = true)] show_candidates: bool) -> Element {
+pub fn EventDetails(
+    event: Event,
+    #[props(default = true)] show_candidates: bool,
+    #[props(default = true)] persisted: bool,
+) -> Element {
     rsx! {
         h1 { "{event.name}" }
-        if let Some(note)=event.organizer_note { blockquote { class:"organizer-note", "{note}" } }
+        if let Some(note)=&event.organizer_note { blockquote { class:"organizer-note", "{note}" } }
         p { class:"field-help", "{event.time_zone} の時刻で表示しています。" }
+        if persisted { {deletion_notice(&event)} }
         if show_candidates {
             ul { class:"cloud-saved-answer",
                 for candidate in &event.candidates {
@@ -772,6 +815,7 @@ fn OrganizerPage(id: String, scope: String) -> Element {
             match result() {
                 Some(Ok(Some((event,matrix)))) => rsx! {
                     h2 { "{event.name}" }
+                    {deletion_notice(&event)}
                     p { "{matrix.responses.len()}人が回答しました。" }
                     OrganizerResponseMatrixView { matrix, show_suggestions: true }
                     SharingNotice {}

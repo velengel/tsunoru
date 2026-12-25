@@ -1,5 +1,3 @@
-#![allow(unused_must_use)]
-
 mod api;
 mod cleanup;
 mod events;
@@ -182,29 +180,32 @@ async fn enforce_rate_limit(request: &Request, env: &Env, operation: &str) -> Ap
 }
 
 async fn cleanup_expired(env: &Env, now: u64) -> Result<()> {
-    let cutoff = now.saturating_sub(RETENTION_SECONDS).to_string();
     let rate_cutoff = now.saturating_sub(24 * 60 * 60).to_string();
     let db = env.d1("DB")?;
     db.batch(vec![
-        db.prepare("DELETE FROM answers WHERE event_id IN (SELECT id FROM events WHERE created_at IS NOT NULL AND created_at < ?1)")
-            .bind(&[cutoff.clone().into()])?,
-        db.prepare("DELETE FROM responses WHERE event_id IN (SELECT id FROM events WHERE created_at IS NOT NULL AND created_at < ?1)")
-            .bind(&[cutoff.clone().into()])?,
-        db.prepare("DELETE FROM candidates WHERE event_id IN (SELECT id FROM events WHERE created_at IS NOT NULL AND created_at < ?1)")
-            .bind(&[cutoff.clone().into()])?,
-        db.prepare(cleanup::EVENT_RETENTION_SQL)
-            .bind(&[cutoff.into()])?,
-        db.prepare("DELETE FROM organizer_sessions WHERE expires_at <= ?1").bind(&[now.to_string().into()])?,
+        db.prepare("DELETE FROM organizer_sessions WHERE expires_at <= ?1")
+            .bind(&[now.to_string().into()])?,
         db.prepare("DELETE FROM rate_limits WHERE window_start < ?1")
             .bind(&[rate_cutoff.into()])?,
-    ]).await?;
-    Ok(())
+    ])
+    .await?;
+    cleanup::delete_due(&db, now).await
 }
 
-#[allow(unused_must_use)]
-#[event(scheduled)]
-pub async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) -> Result<()> {
-    cleanup_expired(&env, Date::now().as_millis() / 1_000).await
+// worker-macros 0.8.5 discards the scheduled handler's Result. Keep its
+// exported ABI, but reject the single awaited promise on cleanup failure.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn scheduled(
+    _event: worker_sys::ScheduledEvent,
+    env: Env,
+    _ctx: worker_sys::ScheduleContext,
+) -> js_sys::Promise {
+    js_sys::futures::future_to_promise(std::panic::AssertUnwindSafe(async move {
+        cleanup_expired(&env, Date::now().as_millis() / 1_000)
+            .await
+            .map(|()| wasm_bindgen::JsValue::UNDEFINED)
+            .map_err(|_| js_sys::Error::new("tsunoru_scheduled_cleanup_failed").into())
+    }))
 }
 
 async fn route(mut request: Request, env: Env) -> ApiResult<Response> {

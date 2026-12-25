@@ -29,6 +29,13 @@
 - 避けられないシステム上の同義語：idempotent replay、`payload_hash`。
 - 参考リンク：[ADR 0052](ADR/0052-save-complete-responses-by-capability.md)
 
+## 自動削除の対象日時
+
+- 意味：日次処理が予定と回答を削除する条件を初めて満たす日時。実際に削除した日時や回答の締め切りを指さない。
+- 使われ方：回答者と主催者が、最後の候補日時から30日後にいつ削除対象になるかを確認する。
+- 避けられないシステム上の同義語：`deletion_eligible_at`。
+- 参考リンク：[ADR 0093](ADR/0093-show-deletion-eligibility.md)、[ADR 0096](ADR/0096-last-candidate-retention.md)
+
 ## TSUNORU
 
 - 同義語：つのる、`tsunoru`。

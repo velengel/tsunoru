@@ -20,6 +20,18 @@ UI の生成が済んでいても、続く Worker build の失敗で公開用デ
 
 コマンド本体の終了は補助プロセスの終了を保証しない。合成コンパイラーが失敗後に子を残すケースを追加し、所有 group の回収までを終了処理に含めた。
 
+## 最後の候補だけがなくなっても残った日時は正しい
+
+二つの候補から遅い方だけを消すと、残った日時は正しく読める。日時の検査だけでは、本来の期限より早く消すことになる。[日次処理](../../cloud/rust-worker/src/cleanup.rs)では、候補を作成時と同じ ID 順に並べ、作成時の内容と照合してから最後の候補を決める。[合成データの試験](../../cloud/rust-worker/test/retention.mjs)では欠損した予定の対象日時は不明になり、処理を繰り返しても残った。
+
+ニューヨークで2024年2月9日 02:00 が最後の候補なら、720時間後は夏時間が始まった3月10日 03:00 になる。試験では `2024-03-10T03:00:00-04:00` を確認した。対象日時を過ぎても回答でき、日次処理の後に同じリンクが 404 になった。
+
+## 削除の取り消しと日次処理の失敗通知は別に検査する
+
+削除記録の保存に失敗したとき、予定と回答を残す試験は以前から通っていた。それでも [修正前の生成物](https://github.com/velengel/tsunoru/pull/45/commits/7257d6c5ff758e29833918b0e70899461b89851b) で同じ失敗を起こすと、Miniflare の日次処理結果は `ok` だった。Rust の関数が返したエラーを、SDK が生成した公開関数が捨てていた。
+
+[公開関数](../../cloud/rust-worker/src/lib.rs) を変更し、[日次処理の結果と関連行](../../cloud/rust-worker/test/retention.mjs) に加え、[生成物から返るエラーと出力](../../cloud/rust-worker/test/scheduled-probe.mjs) を検査する。実行結果だけでは、生の例外をそのまま外へ返しても気づけない。
+
 ## Batching needs a stopping condition
 
 Grouping related fixes did not prevent repeated review passes from expanding this PR. The user's correction sets a two-round limit and makes scope, demonstrated impact and remaining risk part of the merge decision. Review convergence is no longer an unbounded completion requirement; ADR 0043 is authoritative.

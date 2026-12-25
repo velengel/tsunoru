@@ -1,6 +1,25 @@
 use dioxus::prelude::*;
 
 #[test]
+fn creation_explains_the_past_only_case_before_submit() {
+    let html = render(|| {
+        rsx! {
+            tsunoru::cloud::ui::CreateForm { busy:false, initial:None, on_submit: |_| {} }
+        }
+    });
+    assert!(html.contains("最後の候補日時から30日"));
+    assert!(html.contains("作成直後") && html.contains("次の日次処理"));
+}
+
+#[test]
+fn pending_creation_does_not_describe_an_unconfirmed_server_deadline() {
+    let html = dioxus_ssr::render_element(rsx! {
+        tsunoru::cloud::ui::EventDetails { event:event(), persisted:false }
+    });
+    assert!(html.contains("餃子会") && !html.contains("自動削除"));
+}
+
+#[test]
 fn entry_explains_invitations_and_link_access_without_a_shared_secret() {
     let html = render(|| rsx! { tsunoru::cloud::ui::AccessEntry {} });
     for phrase in [
@@ -86,6 +105,7 @@ fn event() -> tsunoru::cloud::Event {
         name: "餃子会".into(),
         time_zone: "Asia/Tokyo".into(),
         organizer_note: None,
+        deletion_eligible_at: None,
         candidates: vec![
             Candidate {
                 id: "first".into(),
