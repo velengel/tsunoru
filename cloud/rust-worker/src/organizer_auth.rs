@@ -403,6 +403,31 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn restore_wait_covers_the_longest_accepted_id_token_even_without_nonce_history() {
+        // The runbook requires 12 hours from the last possible successful login.
+        // Pin that operational limit independently of the implementation.
+        let stopped_at = 1_800_000_000;
+        let reopen_at = stopped_at + 43_200;
+        let check = |exp, at| {
+            verify_claims_at(
+                Claims {
+                    exp,
+                    ..base_claim()
+                },
+                "client",
+                "nonce",
+                at,
+            )
+            .is_ok()
+        };
+        assert!(check(reopen_at, stopped_at));
+        assert!(!check(reopen_at + 1, stopped_at));
+        assert!(check(reopen_at, reopen_at - 1));
+        assert!(!check(reopen_at, reopen_at));
+        assert!(!check(reopen_at, reopen_at + 1));
+    }
+
     fn base_claim() -> Claims {
         Claims {
             iss: "https://accounts.google.com".into(),

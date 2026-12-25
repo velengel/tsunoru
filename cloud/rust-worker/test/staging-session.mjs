@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { APP_ORIGIN, STAGING_TOKEN, request } from "./fixtures.mjs";
 import { alice, bob, identity } from "./identity.mjs";
 
@@ -28,6 +29,14 @@ export async function verifyStagingSession(pool) {
   const config = await request(fixture, "/api/organizer/config", { status: 200 });
   assert.deepEqual(Object.keys(config.json), ["client_id"]);
   await request(fixture, session, { ...post, payload: token, status: 401 });
+  // Simulate restoring to a snapshot preceding this login, then rotating
+  // the Worker secret. The Cookie dies, but Google's signature is independent.
+  const restored = await pool.create({ bindings: { ORGANIZER_SESSION_SECRET: randomBytes(32).toString("hex") } });
+  await request(restored, session, { headers: owner, status: 401 });
+  await login(restored, token);
+  await request(restored, session, { ...post, payload: identity(alice, { exp: Math.floor(Date.now()/1000) - 1 }), status: 401 });
+  await restored.close();
+  console.log("PASS pre-expiry replay after losing nonce history demonstrates why restore must wait");
   const another = await login(fixture, identity(bob));
   assert.notEqual(owner["x-creation-scope"], another["x-creation-scope"]);
   for (const change of [{ iss: "invalid" }, { aud: "other" }, { nonce: "wrong" }, { exp: 1 }]) {

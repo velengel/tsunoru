@@ -56,15 +56,6 @@ pub fn CloudApp() -> Element {
 #[component]
 fn Protected(id: Option<String>) -> Element {
     let mut access = use_context_provider(|| Signal::new(Access::Checking));
-    use_effect(move || {
-        spawn(async move {
-            access.set(match api::organizer_session_status().await {
-                Ok(scope) => Access::Ready(scope),
-                Err(error) if error.needs_access() => Access::Required,
-                Err(_) => Access::Failed,
-            });
-        });
-    });
     let logout = move |_: MouseEvent| {
         access.set(Access::SigningOut);
         spawn(async move {
@@ -84,7 +75,19 @@ fn Protected(id: Option<String>) -> Element {
         document::Script { src: Some(GOOGLE_SIGNIN_JS.to_string()), defer: Some(true) }
         div { id: "organizer-page",
             match access() {
-                Access::Checking => rsx! { p { role: "status", "ログインを確認しています…" } },
+                Access::Checking => rsx! {
+                    p { role: "status", "ログインを確認しています…" }
+                    // Only the current check can mount components that read saved organizer data.
+                    input { id:"organizer-check", r#type:"hidden", oninput:move |event| {
+                        let result = event.value();
+                        access.set(match result.as_str() {
+                            "required" => Access::Required,
+                            scope if super::valid_key(scope) => Access::Ready(result),
+                            _ => Access::Failed,
+                        });
+                    } }
+                    a { class:"text-link", href:"", "もう一度読み込む" }
+                },
                 Access::Required => rsx! { AccessEntry {} },
                 Access::Failed => rsx! {
                     section { class: "message-card", h1 { "主催者のログインを確認できませんでした" }
@@ -99,7 +102,7 @@ fn Protected(id: Option<String>) -> Element {
                 },
                 Access::Ready(scope) => rsx! {
                     button { id:"session-retry", hidden:true, class:"secondary-button", "接続できません。ログインを再確認する" }
-                    div { id:"organizer-private", "data-scope":scope.clone(),
+                    div { id:"organizer-private", hidden:true, "data-scope":scope.clone(),
                         CloudHeader { on_logout: logout }
                         if let Some(id) = id {
                             OrganizerPage { key:"{id}", id, scope:scope.clone() }

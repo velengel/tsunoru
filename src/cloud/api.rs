@@ -50,15 +50,6 @@ impl ApiError {
     }
 }
 
-pub async fn organizer_session_status() -> Result<String, ApiError> {
-    let status = request("GET", "/api/organizer/session", None, None).await?;
-    status["storage_scope"]
-        .as_str()
-        .filter(|s| super::valid_key(s))
-        .map(ToOwned::to_owned)
-        .ok_or_else(ApiError::invalid)
-}
-
 pub async fn organizer_logout() -> Result<(), ApiError> {
     request("DELETE", "/api/organizer/session", None, None)
         .await
