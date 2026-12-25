@@ -15,12 +15,15 @@
 - [x] 判断と用語を記録し、運用担当の操作をテストで先に再現する。
 - [x] ローカルの設定作成・照合と[専用の運用手順](../../cloud/rust-worker/friends-release.md)を一緒に提供する。
 - [x] 仮入力と既存の試用先検査で確認し、自己レビューの結果を反映する。
+- [x] 中断時の一時ファイル・子プロセス回収と終了値を検証する。運用手順で最後の招待取消、外部 D1 の対象、一人での運用を明確にする。
 
 ## 検証
 
 `cloud/rust-worker` で実施。実装前に `node test/friends-release.mjs` の作成操作が終了値1。実装後は `npm run friends:rehearse` が成功した。自己レビューで別ディレクトリへのリンクを許すケースを再現し、修正した。
 
 `node test/friends-release.mjs --wrangler` は固定版 Wrangler による設定の読み取りを含めて成功。`node test/verify-staging-origin.mjs` と `node test/staging-real-url-smoke.test.mjs` で試用設定の整合と旧検証器の通信前停止を確認した。アプリのビルド・実環境・実機はこの検査の対象外。
+
+レビュー後、`node test/friends-release-signals.mjs` で取得直後の SIGINT による一時ディレクトリ残存を再現した。修正後は取得直後・設定コマンド・Wrangler 読み取りで SIGINT は130、SIGTERM は143で終了し、成功表示も残存もなかった。コマンド失敗時の回収も成功した。通常の演習と固定版の読み取りも再確認した。招待取消と D1 の対象選択はコードで照合し、外部操作は行っていない。
 
 ## concern
 
