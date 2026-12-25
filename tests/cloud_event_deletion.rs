@@ -29,3 +29,24 @@ fn creator_can_find_deletion_without_a_destructive_action_next_to_copy() {
     assert!(!html.contains("削除を実行"));
     assert!(!html.contains(&saved().request.organizer_capability));
 }
+
+#[test]
+fn return_check_preserves_an_answer_being_edited_but_not_an_empty_form() {
+    use tsunoru::cloud::{Answer, ui::AnswerForm};
+    for editing in [false, true] {
+        let mut dom = VirtualDom::new_with_props(
+            |editing: bool| {
+                let initial = editing.then(|| Answer {
+                    respondent_name: "編集中".into(),
+                    availabilities: vec![],
+                });
+                rsx! { AnswerForm { event: saved().request.event(), initial, busy:false, on_submit: |_| {} } }
+            },
+            editing,
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("回答を送る"));
+        assert_eq!(html.contains("data-keep-input"), editing);
+    }
+}

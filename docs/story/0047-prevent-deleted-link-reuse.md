@@ -18,6 +18,8 @@
 
 ## to do
 
+- [x] 別ウィンドウから戻ったときと削除をキャンセルしたときに、古い共有リンクと回答を表示し続けない。入力や送信、別画面を妨げないことも確かめる。
+
 - [x] 作成後の案内の不足を描画テストで確認し、削除確認・結果・再読込と別タブの保存競合を検証する。
 - [x] UI を含む生成物を作り、必須検査と自己レビューを行う。
 - [x] 使い捨ての D1 と Worker で、削除後の再送が新規作成になることを確認する。
@@ -32,14 +34,14 @@
 
 - 修正前：Worker の `node verify-local.mjs` で DELETE 200、GET 404 の後、再送は期待した 409 に対して 201 だった。
 - 修正後：[削除試験](../../cloud/rust-worker/test/deleted-links.mjs) は再送 409、並行削除・編集後の関連行ゼロ、移行前後の既存回答保持、記録エラー時の一括取り消し、空の DB への記録再適用を確認した。[運用手順](../../cloud/rust-worker/README.md) の実環境への適用は行っていない。
-- 画面：`cargo test --test cloud_event_deletion` は作成後の削除案内がなく失敗し、案内を加えて成功した。`cargo test --lib cloud::ui::` の5件では確認欄、送信中の二重操作防止、変更された鍵、成否の表示、再読込、別タブの作成記録を描画と状態遷移で確認した。
-- 復帰：[Node の模擬試験](../../cloud/rust-worker/test/event-return.mjs) はソースと配布用 JS で PASS。履歴復帰後の 404 と別画面に切り替えた後の遅延応答を区別した。配布用の8資産は SHA-256 一致。
-- ルート：`cargo test --all-targets`（136件）、同 `--features server`（244件）、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo fmt --check`、Dioxus の `dx build --web` は PASS。
+- 画面：`cargo test --test cloud_event_deletion` は作成後の削除案内がなく失敗し、案内を加えて成功した。最終のルート検査では削除画面の状態・鍵・再表示に加え、キャンセル時の集計破棄と再取得、入力済みの回答を保護する表示も確認した。
+- 復帰：[Node の模擬試験](../../cloud/rust-worker/test/event-return.mjs) はソースと配布用 JS で各2件 PASS。フォーカスだけの復帰、重なる通知、履歴復帰後の 404、送信中・入力中・画面切替後の遅延応答を区別した。配布用の8資産は SHA-256 一致。
+- ルート：`cargo test --all-targets`（138件）、同 `--features server`（246件）、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo fmt --check`、Dioxus の `dx build --web` は PASS。
 - Worker：`cargo test --locked`、`cargo check --locked --target wasm32-unknown-unknown`、同じ対象の `cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings`、`cargo fmt --check`、`npm run check`、`PATH="$HOME/.cargo/bin:$PATH" npm run build:app`、生成後の `npm test` は PASS。
 - 自己レビュー：[過去の移行・復元判断](../review-judge-logs.md) と照合し、本人と鍵を条件にした削除、直後の記録、作成時の照合を確認した。独立検証の結果は [PR #44](https://github.com/velengel/tsunoru/pull/44) に記載する。
 
 ## ブラウザーでの独立検証条件
 
-ローカルの描画テストでは画面幅やキー入力、実際のフォーカス移動は判定できない。合成データを使い、320px で長い予定名とボタンが欠けず、集計から「この予定を削除…」を選ぶと「キャンセル」にフォーカスが移ることを確認する。Escape とキャンセルのどちらでも削除要求は出ず、元のボタンに戻る。
+ローカルの描画テストでは画面幅やキー入力、実際のフォーカス移動は判定できない。合成データを使い、320px で長い予定名とボタンが欠けず、集計から「この予定を削除…」を選ぶと「キャンセル」にフォーカスが移ることを確認する。Escape とキャンセルのどちらでも削除要求は出ず、集計の再取得後に元のボタンに戻る。別タブで削除済みなら集計やリンクを再掲せず、エラーにフォーカスを移す。
 
 Tab で確認欄へ移り、Space で選択してから確定する。連打でも DELETE は1回。別人・鍵変更・通信断では完了を表示しない。成功時は旧 URL と作成画面を再読込してもリンクが使えず、別のタブで作った予定とその鍵は残る。

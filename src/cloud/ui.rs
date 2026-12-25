@@ -527,7 +527,7 @@ fn ResponseEditor(event: Event) -> Element {
     let current = saved();
     let live_id = event.id.clone();
     rsx! {
-        article { class:"public-event cloud-card", "data-live-event":live_id,
+        article { class:"public-event cloud-card", "data-live-event":live_id, "data-sending":busy().to_string(),
             EventDetails { event:event.clone(), show_candidates:storage_failed() || current.as_ref().is_some_and(|r| r.accepted && !editing()) }
             if !loaded() { p { role:"status", "保存した回答を確認しています…" } }
             else if let Some(record)=current {
@@ -606,10 +606,11 @@ pub fn AnswerForm(
     let mut name = use_signal(|| initial_name);
     let mut choices = use_signal(|| initial_choices);
     let mut message = use_signal(String::new);
+    let mut unavailable = use_signal(|| false);
     let submit_event = event.clone();
     rsx! {
         form { class:"availability-form", novalidate:true, onsubmit:move |event| {
-            event.prevent_default(); if busy { return; }
+            event.prevent_default(); if busy || unavailable() { return; }
             match Answer::prepare(&submit_event,&name(),&choices()) {
                 Ok(answer) => { message.set(String::new()); on_submit.call(answer); },
                 Err(error) => {
@@ -638,7 +639,13 @@ pub fn AnswerForm(
                 } }
             }
             StatusMessage { message:message() }
-            button { class:"primary-button", r#type:"submit", disabled:busy, if busy { "送信しています…" } else { "回答を送る" } }
+            if !name().is_empty() || !choices.read().is_empty() || unavailable() {
+                input { r#type:"hidden", "data-keep-input":"", oninput:move |_| unavailable.set(true) }
+            }
+            if unavailable() {
+                p { role:"alert", class:"form-error", "予定が見つからないため、回答は送れません。入力内容はこの画面に残っています。" }
+            }
+            button { class:"primary-button", r#type:"submit", disabled:busy || unavailable(), if busy { "送信しています…" } else { "回答を送る" } }
         }
     }
 }
@@ -755,10 +762,7 @@ fn OrganizerPage(id: String, scope: String) -> Element {
         return rsx! {
             deletion::DeleteFlow {
                 name: event.name, event_id: id, scope, authority: key,
-                on_cancel: move |_| {
-                    restore_focus.set(true);
-                    confirming.set(false);
-                },
+                on_cancel: move |_| deletion::cancel(confirming, restore_focus, result),
             }
         };
     }
@@ -773,7 +777,17 @@ fn OrganizerPage(id: String, scope: String) -> Element {
                     SharingNotice {}
                     ShareLink { path:format!("/events/{}",event.id) }
                 },
-                Some(Err(error)) => rsx! { StatusMessage { message:error.message().to_owned() } },
+                Some(Err(error)) => rsx! {
+                    p { id:"summary-error", role:"alert", class:"form-error", tabindex:"-1",
+                        onmounted: move |_| {
+                            if restore_focus() {
+                                restore_focus.set(false);
+                                browser::focus("summary-error");
+                            }
+                        },
+                        "{error.message()}"
+                    }
+                },
                 _ => rsx! { p { role:"status", "回答を読み込んでいます…" } },
             }
             button { class:"secondary-button", r#type:"button", disabled:result.state()==UseResourceState::Pending,

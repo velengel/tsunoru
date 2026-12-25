@@ -5,6 +5,18 @@ use dioxus::prelude::*;
 const DEVICE_NOTICE: &str =
     "端末に保存された作成内容・回答・鍵や、すでに開いた画面の内容は消えません。";
 
+pub(super) fn cancel<T: 'static>(
+    mut confirming: Signal<bool>,
+    mut restore_focus: Signal<bool>,
+    mut summary: Resource<T>,
+) {
+    // restart alone keeps the old value until the request finishes.
+    summary.clear();
+    summary.restart();
+    restore_focus.set(true);
+    confirming.set(false);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Confirm,
@@ -170,6 +182,40 @@ fn DeleteView(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_rechecks_before_redisplaying_the_link_and_answers() {
+        use std::{cell::Cell, rc::Rc};
+        type Observation = Rc<Cell<Option<[bool; 4]>>>;
+        let observed = Rc::new(Cell::new(None));
+        let mut dom = VirtualDom::new_with_props(
+            |observed: Observation| {
+                let confirming = use_signal(|| true);
+                let restore_focus = use_signal(|| false);
+                let mut summary = use_resource(|| async { "fresh" });
+                use_hook(move || {
+                    summary.set(Some("old link and answers"));
+                    let previous = summary.task();
+                    cancel(confirming, restore_focus, summary);
+                    observed.set(Some([
+                        confirming(),
+                        restore_focus(),
+                        summary().is_none(),
+                        summary.task() != previous,
+                    ]));
+                });
+                rsx! {}
+            },
+            observed.clone(),
+        );
+        dom.rebuild_in_place();
+        let [confirming, restore, empty, restarted] = observed.get().expect("cancel observed");
+        assert!(!confirming && restore);
+        assert!(
+            empty && restarted,
+            "stale summary cleared: {empty}, request restarted: {restarted}"
+        );
+    }
 
     struct ReadOnlyKey(Option<String>);
     impl Store for ReadOnlyKey {
