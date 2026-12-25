@@ -101,6 +101,10 @@ fn datetime_valid(candidate: &Candidate, time_zone: Tz) -> bool {
             .is_some()
 }
 
+fn deleted_link_hash(id: &str) -> String {
+    hash(&format!("deleted-event-link:v1\n{id}"))
+}
+
 pub(super) async fn create_event(
     request: &mut Request,
     env: &Env,
@@ -165,9 +169,12 @@ pub(super) async fn create_event(
     let created_at = (Date::now().as_millis() / 1_000).to_string();
     let result = owner.batch(&db, vec![
         ("INSERT INTO events(id,name,organizer_note,time_zone,organizer_capability_hash,creation_payload_hash,created_at,owner_hash)
-          SELECT ?,?,?,?,?,?,?,owner_hash FROM active WHERE true ON CONFLICT(id) DO NOTHING",
+          SELECT ?,?,?,?,?,?,?,owner_hash FROM active
+          WHERE NOT EXISTS(SELECT 1 FROM deleted_event_links WHERE id_hash=?)
+          ON CONFLICT(id) DO NOTHING",
          vec![input.id.clone().into(), input.name.clone().into(), input.organizer_note.clone().map_or(JsValue::NULL, Into::into),
-              input.time_zone.into(), capability_hash.clone().into(), payload_hash.clone().into(), created_at.into()]),
+              input.time_zone.into(), capability_hash.clone().into(), payload_hash.clone().into(), created_at.into(),
+              deleted_link_hash(&input.id).into()]),
         ("INSERT INTO candidates(event_id,id,local_date,local_time)
           SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.local_date'),json_extract(value,'$.local_time')
           FROM json_each(?), active WHERE changes() = 1",
@@ -424,6 +431,10 @@ pub(super) async fn delete_event(
         ("DELETE FROM responses WHERE event_id IN (SELECT id FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active))", params.clone()),
         ("DELETE FROM candidates WHERE event_id IN (SELECT id FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active))", params.clone()),
         ("DELETE FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active)", params),
+        // Keep adjacent: only the authorized event DELETE can retire this URL.
+        // A failed insert rolls back the entire batch, including dependent rows.
+        ("INSERT INTO deleted_event_links(id_hash) SELECT ? FROM active WHERE changes()=1",
+         vec![deleted_link_hash(id).into()]),
     ]).await?;
     if result[0].results::<PublicEvent>()?.is_empty() {
         return Err(ApiError::new(404, "event_not_found"));
@@ -435,7 +446,7 @@ pub(super) async fn delete_event(
         .meta()?
         .and_then(|meta| meta.changes)
         .unwrap_or_default();
-    if deleted != 1 {
+    if deleted != 1 || result[6].meta()?.and_then(|meta| meta.changes) != Some(1) {
         return Err(ApiError::new(409, "delete_conflict"));
     }
     json_response(200, &json!({"deleted": true}))

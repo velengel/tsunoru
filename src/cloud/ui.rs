@@ -1,4 +1,7 @@
 //! The limited browser journey: enter, create, answer, and view organizer results.
+mod deletion;
+mod saved_event;
+
 use super::{
     Answer, Candidate, CreateRequest, CreationRecord, Event, ResponseRecord, Store, api,
     creation_key, load_creation, load_organizer, load_response, response_matrix, save_creation,
@@ -19,6 +22,7 @@ use std::collections::BTreeMap;
 
 const CLOUD_CSS: Asset = asset!("/assets/cloud.css");
 const GOOGLE_SIGNIN_JS: Asset = asset!("/assets/google-signin.js");
+const EVENT_RETURN_JS: Asset = asset!("/assets/event-return.js");
 
 #[derive(Clone, PartialEq)]
 enum Access {
@@ -49,6 +53,7 @@ pub fn CloudApp() -> Element {
         document::Link { rel: "icon", href: crate::FAVICON }
         document::Link { rel: "stylesheet", href: crate::MAIN_CSS }
         document::Link { rel: "stylesheet", href: CLOUD_CSS }
+        document::Script { src: Some(EVENT_RETURN_JS.to_string()), defer: Some(true) }
         main { class: "app-shell cloud-shell", Router::<CloudRoute> {} }
     }
 }
@@ -202,6 +207,7 @@ fn CreationPage(scope: String) -> Element {
     let mut storage_failed = use_signal(|| false);
     let mut message = use_signal(String::new);
     let mut busy = use_signal(|| false);
+    let mut conflict = use_signal(|| false);
     use_effect(move || {
         match load_creation(&LocalStore, &scope()) {
             Ok(saved) => record.set(saved),
@@ -217,7 +223,9 @@ fn CreationPage(scope: String) -> Element {
             return;
         }
         // A reloaded pending operation must still be writable before re-sending.
-        if let Err(error) = save_creation(&LocalStore, &scope(), &next) {
+        if let Err(error) = saved_event::check_current(&LocalStore, &scope(), record().as_ref())
+            .and_then(|_| save_creation(&LocalStore, &scope(), &next))
+        {
             message.set(error);
             return;
         }
@@ -227,6 +235,13 @@ fn CreationPage(scope: String) -> Element {
         spawn(async move {
             match api::create(&next.request, &scope()).await {
                 Ok(()) => {
+                    if let Err(error) =
+                        saved_event::check_current(&LocalStore, &scope(), Some(&next))
+                    {
+                        message.set(error);
+                        busy.set(false);
+                        return;
+                    }
                     let mut accepted = next;
                     accepted.accepted = true;
                     // A failed acknowledgement write leaves the durable request
@@ -237,7 +252,9 @@ fn CreationPage(scope: String) -> Element {
                 Err(error) if error.status == 400 && error.code == "invalid_request" => {
                     // This API error guarantees validation stopped before any
                     // database write. Only this response permits editing anew.
-                    match LocalStore.remove(&creation_key(&scope())) {
+                    match saved_event::check_current(&LocalStore, &scope(), Some(&next))
+                        .and_then(|_| LocalStore.remove(&creation_key(&scope())))
+                    {
                         Ok(()) => {
                             initial.set(Some(next.request.input()));
                             record.set(None);
@@ -245,6 +262,13 @@ fn CreationPage(scope: String) -> Element {
                         }
                         Err(error) => message.set(error),
                     }
+                }
+                Err(error) if error.status == 409 && error.code == "event_conflict" => {
+                    conflict.set(true);
+                    message.set(
+                        "同じリンクで作成できません。削除済みか、保存内容が一致していません。"
+                            .to_owned(),
+                    );
                 }
                 Err(error) => handle_error(error, access, message),
             }
@@ -255,17 +279,26 @@ fn CreationPage(scope: String) -> Element {
         return rsx! { p { role: "status", "保存した内容を確認しています…" } };
     }
     if let Some(saved) = record() {
-        if saved.accepted {
-            let event = saved.request.event();
+        if saved.accepted || conflict() {
+            let event_id = saved.request.id.clone();
             return rsx! {
-                CreatedView { event }
+                if saved.accepted {
+                    saved_event::SavedEvent { key: "{event_id}", event_id }
+                } else {
+                    section { class:"message-card cloud-card",
+                        h1 { "送信途中のイベント" }
+                        h2 { "{saved.request.name}" }
+                        p { "別のイベントを作ると、この端末の送信途中の作成記録は消えます。予定ごとの鍵は残ります。" }
+                    }
+                }
+                StatusMessage { message: message() }
                 button { class: "secondary-button cloud-new-event", onclick: move |_| {
-                    match LocalStore.remove(&creation_key(&scope())) {
-                        Ok(()) => { record.set(None); initial.set(None); message.set(String::new()); },
+                    match saved_event::check_current(&LocalStore, &scope(), Some(&saved))
+                        .and_then(|_| LocalStore.remove(&creation_key(&scope()))) {
+                        Ok(()) => { record.set(None); initial.set(None); conflict.set(false); message.set(String::new()); },
                         Err(error) => message.set(error),
                     }
                 }, "別のイベントを作る" }
-                StatusMessage { message: message() }
             };
         }
         let event = saved.request.event();
@@ -385,7 +418,7 @@ pub fn CreatedView(event: Event) -> Element {
     let path = format!("/events/{}", event.id);
     let summary = format!("{path}/summary");
     rsx! {
-        section { class:"success-card cloud-card", aria_labelledby:"created-heading",
+        section { class:"success-card cloud-card", aria_labelledby:"created-heading", "data-live-event":event.id.clone(),
             h1 { id:"created-heading", tabindex:"-1", onmounted:move |_| browser::focus("created-heading"), "イベントを作りました" }
             h2 { "{event.name}" }
             SharingNotice {}
@@ -395,6 +428,7 @@ pub fn CreatedView(event: Event) -> Element {
                 a { class:"primary-button link-button", href:"{path}", "回答用ページを開く" }
                 a { class:"secondary-button link-button", href:"{summary}", "みんなの回答を確認" }
             }
+            p { class:"field-help", "予定の削除は「みんなの回答を確認」から行えます。" }
             p { class:"field-help", "回答の確認には、このブラウザーと作成時のGoogleアカウントが必要です。ログアウトしてもこの端末に作成内容と鍵が残ります。" }
         }
     }
@@ -491,8 +525,9 @@ fn ResponseEditor(event: Event) -> Element {
         });
     };
     let current = saved();
+    let live_id = event.id.clone();
     rsx! {
-        article { class:"public-event cloud-card",
+        article { class:"public-event cloud-card", "data-live-event":live_id, "data-sending":busy().to_string(),
             EventDetails { event:event.clone(), show_candidates:storage_failed() || current.as_ref().is_some_and(|r| r.accepted && !editing()) }
             if !loaded() { p { role:"status", "保存した回答を確認しています…" } }
             else if let Some(record)=current {
@@ -571,10 +606,11 @@ pub fn AnswerForm(
     let mut name = use_signal(|| initial_name);
     let mut choices = use_signal(|| initial_choices);
     let mut message = use_signal(String::new);
+    let mut unavailable = use_signal(|| false);
     let submit_event = event.clone();
     rsx! {
         form { class:"availability-form", novalidate:true, onsubmit:move |event| {
-            event.prevent_default(); if busy { return; }
+            event.prevent_default(); if busy || unavailable() { return; }
             match Answer::prepare(&submit_event,&name(),&choices()) {
                 Ok(answer) => { message.set(String::new()); on_submit.call(answer); },
                 Err(error) => {
@@ -603,7 +639,13 @@ pub fn AnswerForm(
                 } }
             }
             StatusMessage { message:message() }
-            button { class:"primary-button", r#type:"submit", disabled:busy, if busy { "送信しています…" } else { "回答を送る" } }
+            if !name().is_empty() || !choices.read().is_empty() || unavailable() {
+                input { r#type:"hidden", "data-keep-input":"", oninput:move |_| unavailable.set(true) }
+            }
+            if unavailable() {
+                p { role:"alert", class:"form-error", "予定が見つからないため、回答は送れません。入力内容はこの画面に残っています。" }
+            }
+            button { class:"primary-button", r#type:"submit", disabled:busy || unavailable(), if busy { "送信しています…" } else { "回答を送る" } }
         }
     }
 }
@@ -671,9 +713,12 @@ fn OrganizerPage(id: String, scope: String) -> Element {
     let mut access = use_context::<Signal<Access>>();
     let mut authority = use_signal(|| None::<String>);
     let mut message = use_signal(String::new);
+    let mut confirming = use_signal(|| false);
+    let mut restore_focus = use_signal(|| false);
     let authority_id = id.clone();
+    let authority_scope = scope.clone();
     use_effect(
-        move || match load_organizer(&LocalStore, &scope, &authority_id) {
+        move || match load_organizer(&LocalStore, &authority_scope, &authority_id) {
             Ok(value) => authority.set(value),
             Err(error) => message.set(error),
         },
@@ -710,6 +755,17 @@ fn OrganizerPage(id: String, scope: String) -> Element {
             }
         };
     }
+    if confirming()
+        && let Some(Ok(Some((event, _)))) = result()
+        && let Some(key) = authority()
+    {
+        return rsx! {
+            deletion::DeleteFlow {
+                name: event.name, event_id: id, scope, authority: key,
+                on_cancel: move |_| deletion::cancel(confirming, restore_focus, result),
+            }
+        };
+    }
     rsx! {
         section { class:"cloud-results",
             h1 { "みんなの回答" }
@@ -721,11 +777,36 @@ fn OrganizerPage(id: String, scope: String) -> Element {
                     SharingNotice {}
                     ShareLink { path:format!("/events/{}",event.id) }
                 },
-                Some(Err(error)) => rsx! { StatusMessage { message:error.message().to_owned() } },
+                Some(Err(error)) => rsx! {
+                    p { id:"summary-error", role:"alert", class:"form-error", tabindex:"-1",
+                        onmounted: move |_| {
+                            if restore_focus() {
+                                restore_focus.set(false);
+                                browser::focus("summary-error");
+                            }
+                        },
+                        "{error.message()}"
+                    }
+                },
                 _ => rsx! { p { role:"status", "回答を読み込んでいます…" } },
             }
             button { class:"secondary-button", r#type:"button", disabled:result.state()==UseResourceState::Pending,
                 onclick:move |_| result.restart(), "回答を更新" }
+            if matches!(result(), Some(Ok(Some(_)))) && result.state() != UseResourceState::Pending {
+                div { class: "delete-entry", "data-live-event":id,
+                    button {
+                        id: "delete-event", class: "secondary-button", r#type: "button",
+                        onmounted: move |_| {
+                            if restore_focus() {
+                                restore_focus.set(false);
+                                browser::focus("delete-event");
+                            }
+                        },
+                        onclick: move |_| confirming.set(true),
+                        "この予定を削除…"
+                    }
+                }
+            }
         }
     }
 }

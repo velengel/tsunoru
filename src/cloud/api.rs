@@ -55,6 +55,23 @@ pub async fn organizer_logout() -> Result<(), ApiError> {
         .await
         .map(|_| ())
 }
+pub(super) async fn delete_event(id: &str, capability: &str) -> Result<(), ApiError> {
+    if !super::valid_id(id) || !super::valid_key(capability) {
+        return Err(ApiError::invalid());
+    }
+    let reply = request(
+        "DELETE",
+        &format!("/api/events/{id}"),
+        None,
+        Some(("x-organizer-capability", capability)),
+    )
+    .await?;
+    if reply["deleted"] != true {
+        return Err(ApiError::invalid());
+    }
+    Ok(())
+}
+
 pub async fn create(input: &CreateRequest, scope: &str) -> Result<(), ApiError> {
     let reply = request(
         "POST",

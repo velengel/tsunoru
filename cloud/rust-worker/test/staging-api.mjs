@@ -451,6 +451,7 @@ async function checkMigration(pool) {
   await db.prepare("INSERT INTO events(id,name,time_zone,organizer_capability_hash,creation_payload_hash) VALUES('old','private','UTC',?,?)")
     .bind(capability(82), capability(83)).run();
   await apply(migration);
+  await apply(await readFile(new URL("../migrate-deleted-links.sql", import.meta.url), "utf8"));
   assert.deepEqual(await db.prepare("SELECT name,owner_hash FROM events WHERE id='old'").first(),
     { name: "private", owner_hash: null });
   await dispatch(fixture, "/api/events/old", { status: 404 });
