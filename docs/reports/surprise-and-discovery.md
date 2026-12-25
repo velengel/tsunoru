@@ -1,5 +1,13 @@
 # Surprise & Discovery
 
+## 演習の中断と子プロセスの終了順（PR #43）
+
+中断直後にプロセス群を照会すると、macOS では `kill EPERM` が制限外でも起きた。[演習の実行処理](../../cloud/rust-worker/test/friends-process.mjs)は、まず直接の子に終了を求め、終了通知を受けてから所有する群を回収する。子孫が出力先を引き継ぐ場合に備え、パイプが閉じるのを待つのはその後にした。[中断試験](../../cloud/rust-worker/test/friends-release-signals.mjs)では終了要求を無視する子も回収した。
+
+## 実利用先の設定ディレクトリ（PR #43）
+
+末尾が `/` のパスで `lstatSync` を呼ぶと、ディレクトリへのリンク自体を調べるつもりでもリンク先を検査してしまった。仮の `friends.local` を別の場所へのリンクに置き換えると、設定作成が成功した。末尾の区切りを外してリンクを拒否し、[作成操作の回帰試験](../../cloud/rust-worker/test/friends-release.mjs)で確認した。
+
 ## 限定公開版のブラウザー境界
 
 2026-09-06、PR #13。Dioxus の `document::Title` は内部で eval を呼ぶため、自前の `document::eval` を除くだけでは厳しい CSP に適合しなかった。固定タイトルを静的 HTML に任せ、実際の画面操作で CSP 違反が出ないことを確認した。
