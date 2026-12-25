@@ -410,3 +410,11 @@ The fixes are prepared for commit and verification. This is the second and final
 2. **要対応・運用修正**。復元した DB に使用済み記録がなく、秘密値だけが変わった条件で、旧 Cookie は401でも同じ署名済み ID トークンは再受理された。新しい設定は設けず、全経路の遮断と処理完了から少なくとも12時間待つ手順に変更した。時計の誤差や復元前の上限が不明なら再開しない。`cloud/rust-worker/README.md:33–41`、`test/staging-session.mjs` と `src/organizer_auth.rs:407`。最長残存期間43,200秒は受理、43,201秒は拒否。最長のトークンも期限の1秒前は受理、到達時と1秒後は拒否。実環境の復元はしていない。
 
 両 cargo test、全機能 Clippy、fmt、通常 Web ビルド、Worker の cargo test・Wasm check・Clippy・fmt・npm run check、CSR 再生成と生成後の npm test、7資産の SHA-256 照合は PASS。旧候補の独立 QA は [Story 0046](story/0046-invited-pilot.md) に区別して記録した。修正後の独立再検査・実 Google・実機・配備を示す結果ではない。
+
+## PR #44 予定ごとの削除（自己レビュー）
+
+[既存 API の修正](https://github.com/velengel/tsunoru/commit/c76f859752f29032fabea2b42f7f401bd84ec1e9) と[削除画面](https://github.com/velengel/tsunoru/pull/44)を合わせて確認した。以下はローカルでの判断で、GitHub のレビューコメントではない。
+
+- **対応**：#42 の別タブ復帰時の本人確認だけでは、同一アカウントの別タブで消した共有 URL を表示し続ける。保存済みの作成結果は GET 成功後だけ表示し、履歴やタブ復帰時の 404 は同じ表示が残っている場合だけ再読込する。別画面への遅延応答は `test/event-return.mjs` で確認した。
+- **対応**：集計表示後にも鍵やセッションが変わり得る。削除時に端末の鍵を読み直し、Worker では本人と固有鍵を削除と同じバッチで照合する。通信断を成功と扱わない。`src/cloud/ui/deletion.rs` と `cloud/rust-worker/test/deleted-links.mjs` で、鍵の変更・重複操作・別人・削除後再送を区別した。
+- **変更しない**：端末の作成記録を自動で消すと別の予定の再送を妨げる。削除操作から端末に書き込まず、別の予定を作る操作では古いタブが新しい作成記録を消さないように読み直す。複数タブの完全な排他制御は行わない。[ADR 0092b](ADR/0092b-recheck-saved-events.md)

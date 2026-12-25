@@ -30,3 +30,21 @@ html, body { min-width: 0; }
 .sharing-notice { line-height: 1.7; border-inline-start: 3px solid #64816a; padding-inline-start: .85rem; }
 .sharing-notice strong { display: block; }
 .cloud-shell [hidden] { display: none !important; }
+
+.delete-entry { margin-top: 2rem; padding-top: 1.25rem; border-top: 1px solid #c6cfc4; }
+.delete-entry button { color: #872d21; background: transparent; border-color: #bd877e; }
+.delete-entry button:hover { background: #fff0ec; }
+.delete-confirm { padding: clamp(1rem, 4vw, 2rem); border: 1px solid #d8c8ba; border-radius: 1rem; background: #fffdf7; line-height: 1.65; }
+.delete-confirm h1 { font-size: clamp(1.35rem, 4vw, 2rem); line-height: 1.4; margin: 0; }
+.delete-confirm h2 { font-size: 1.25rem; }
+.delete-confirm strong { color: #872d21; }
+.delete-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 1rem; margin-top: 1.5rem; }
+.delete-check { display: flex; gap: .75rem; align-items: center; min-height: 44px; max-width: 100%; cursor: pointer; }
+.delete-check input { flex: 0 0 1.25rem; height: 1.25rem; margin: 0; accent-color: #982f20; }
+.delete-actions button { max-width: 100%; min-width: 0; }
+.delete-actions button:disabled { cursor: not-allowed; }
+.delete-actions .delete-execute { background: #982f20; border-color: #982f20; box-shadow: none; }
+.delete-actions .delete-execute:hover:not(:disabled) { background: #762315; }
+@media (max-width: 520px) {
+  .delete-actions button { width: 100%; }
+}
