@@ -401,3 +401,12 @@ The fixes are prepared for commit and verification. This is the second and final
 | 6 実 URL 検証器 | 通信前に停止。旧コードを送信する検証は招待制を確認できず、実セッションの手渡しも避けたい。現行手順を Worker README に記載した。 | `scripts/verify-staging-real-url.mjs`、`test/staging-real-url-smoke.test.mjs`。旧コード指定でも fetch 呼出し0、明示エラー。 |
 
 自レビュー：本人確認だけで回答を返さず、一覧と管理操作で作成者と固有鍵を併用する。画面の保存先は主催者別とし、API は端末の保存先識別子を認証に使わない。公開用資産7件には旧試用経路と招待設定名が含まれなかった。検証結果の区分は [Story 0046](story/0046-invited-pilot.md) に記載した。
+
+## PR #42 独立レビュー（47a46b9、2026-12-25）
+
+[Draft #42](https://github.com/velengel/tsunoru/pull/42) の [47a46b9](https://github.com/velengel/tsunoru/commit/47a46b9dadbbaaad5e8e5f0741ecef264807e2d2) に対するローカルの一括指摘。GitHub のコメントではないため、個別のコメント URL はない。先行判断1・5について、新しい再現結果に基づき [bc46458](https://github.com/velengel/tsunoru/commit/bc4645834c3f3faa8e04158821065ec9bfd30cac) で次の2件を修正した。
+
+1. **必須・修正**。初回照合の間は非公開部分がまだないので、表示済みの画面を前提にした通知処理では再照合が0回だった。別ウィンドウから戻るだけでも同じ問題が残る。初回要求の前に監視を始め、通知、表示復帰、フォーカス復帰のたびに古い要求と表示待ちの確認結果を無効にした。未確認の画面は隠し、本人が同じなら再読込せず入力・フォーカス・選択範囲を保つ。`assets/google-signin.js:35–104`、`src/cloud/ui.rs:81,105`。Node の `test/organizer-return.mjs` は修正前に失敗し、修正後はソースと配布用 JS で各6件 PASS。A と B の返却順を逆にした場合、描画直前の切替、通知なしの復帰も含む。
+2. **要対応・運用修正**。復元した DB に使用済み記録がなく、秘密値だけが変わった条件で、旧 Cookie は401でも同じ署名済み ID トークンは再受理された。新しい設定は設けず、全経路の遮断と処理完了から少なくとも12時間待つ手順に変更した。時計の誤差や復元前の上限が不明なら再開しない。`cloud/rust-worker/README.md:33–41`、`test/staging-session.mjs` と `src/organizer_auth.rs:407`。最長残存期間43,200秒は受理、43,201秒は拒否。最長のトークンも期限の1秒前は受理、到達時と1秒後は拒否。実環境の復元はしていない。
+
+両 cargo test、全機能 Clippy、fmt、通常 Web ビルド、Worker の cargo test・Wasm check・Clippy・fmt・npm run check、CSR 再生成と生成後の npm test、7資産の SHA-256 照合は PASS。旧候補の独立 QA は [Story 0046](story/0046-invited-pilot.md) に区別して記録した。修正後の独立再検査・実 Google・実機・配備を示す結果ではない。
