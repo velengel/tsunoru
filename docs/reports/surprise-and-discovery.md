@@ -12,6 +12,12 @@ UI の生成が済んでいても、続く Worker build の失敗で公開用デ
 
 コマンド本体の終了は補助プロセスの終了を保証しない。合成コンパイラーが失敗後に子を残すケースを追加し、所有 group の回収までを終了処理に含めた。
 
+## 日次削除の境界で夏時間が切り替わる場合
+
+作成から30日ちょうどでは、[日次削除の条件](../../cloud/rust-worker/src/cleanup.rs)をまだ満たさない。ニューヨークで2024年2月9日 01:59:59 に作成した例では、30日後の 01:59:59 の次の秒が 03:00:00 になる。現地の時計を1秒進めて 02:00:00 と表示すると、存在しない時刻になってしまう。
+
+[Worker の試験](../../cloud/rust-worker/test/staging-api.mjs)では、経過秒数を足してからイベントの時間帯に変換し、`2024-03-10T03:00:00-04:00` を確認した。この予定は対象日時を過ぎても回答でき、日次処理の後に同じリンクが 404 になった。
+
 ## Batching needs a stopping condition
 
 Grouping related fixes did not prevent repeated review passes from expanding this PR. The user's correction sets a two-round limit and makes scope, demonstrated impact and remaining risk part of the merge decision. Review convergence is no longer an unbounded completion requirement; ADR 0043 is authoritative.

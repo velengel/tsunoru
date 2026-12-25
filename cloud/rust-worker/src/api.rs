@@ -56,12 +56,13 @@ struct PublicEvent {
     name: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct EventMetadata {
     id: String,
     name: String,
     organizer_note: Option<String>,
     time_zone: String,
+    created_at: Option<String>,
 }
 
 fn datetime_valid(candidate: &Candidate, time_zone: Tz) -> bool {
@@ -191,7 +192,9 @@ pub(super) async fn create_event(
 pub(super) async fn get_event(id: &str, env: &Env) -> ApiResult<Response> {
     let db = env.d1("DB")?;
     let event: EventMetadata = db
-        .prepare("SELECT id,name,organizer_note,time_zone FROM events WHERE id=?1 AND owner_hash IS NOT NULL")
+        .prepare("SELECT id,name,organizer_note,time_zone,
+                  CASE WHEN typeof(created_at)='integer' THEN CAST(created_at AS TEXT) END AS created_at
+                  FROM events WHERE id=?1 AND owner_hash IS NOT NULL")
         .bind(&[id.into()])?
         .first(None)
         .await?
@@ -202,9 +205,18 @@ pub(super) async fn get_event(id: &str, env: &Env) -> ApiResult<Response> {
         .all()
         .await?
         .results()?;
+    let deletion_eligible_at = cleanup::deletion_eligible_at(
+        event.created_at.as_deref(),
+        &event.time_zone,
+        Date::now().as_millis() / 1_000,
+    );
     json_response(
         200,
-        &json!({"id":event.id,"name":event.name,"organizer_note":event.organizer_note,"time_zone":event.time_zone,"candidates":candidates}),
+        &json!({
+            "id": event.id, "name": event.name, "organizer_note": event.organizer_note,
+            "time_zone": event.time_zone, "candidates": candidates,
+            "deletion_eligible_at": deletion_eligible_at,
+        }),
     )
 }
 

@@ -1,6 +1,14 @@
 use dioxus::prelude::*;
 
 #[test]
+fn pending_creation_does_not_describe_an_unconfirmed_server_deadline() {
+    let html = dioxus_ssr::render_element(rsx! {
+        tsunoru::cloud::ui::EventDetails { event:event(), persisted:false }
+    });
+    assert!(html.contains("餃子会") && !html.contains("自動削除"));
+}
+
+#[test]
 fn entry_explains_invitations_and_link_access_without_a_shared_secret() {
     let html = render(|| rsx! { tsunoru::cloud::ui::AccessEntry {} });
     for phrase in [
@@ -86,6 +94,7 @@ fn event() -> tsunoru::cloud::Event {
         name: "餃子会".into(),
         time_zone: "Asia/Tokyo".into(),
         organizer_note: None,
+        deletion_eligible_at: None,
         candidates: vec![
             Candidate {
                 id: "first".into(),

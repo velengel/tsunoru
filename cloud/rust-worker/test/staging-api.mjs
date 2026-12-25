@@ -58,6 +58,32 @@ async function submit(fixture, id, token, payload, status) {
   return response;
 }
 
+async function checkDeletionTime(fixture) {
+  const id = "eligibility";
+  const payload = { ...event(id), time_zone: "America/New_York" };
+  await createEvent(fixture, id, { payload });
+  const read = async () => (await dispatch(fixture, `/api/events/${id}`, { status: 200 })).json;
+  const { created_at } = await fixture.db.prepare("SELECT created_at FROM events WHERE id=?").bind(id).first();
+  const current = await read();
+  assertPublicPayload(current);
+  assert.deepEqual(Object.keys(current).sort(),
+    ["candidates", "deletion_eligible_at", "id", "name", "organizer_note", "time_zone"]);
+  assert.equal(Date.parse(current.deletion_eligible_at), (created_at + 30 * 86400 + 1) * 1000);
+
+  const setCreated = (value) => fixture.db.prepare("UPDATE events SET created_at=? WHERE id=?").bind(value, id).run();
+  for (const invalid of [0, -1, "bad", 123.5, Date.now(), Math.floor(Date.now() / 1000) + 86400]) {
+    await setCreated(invalid);
+    assert.equal((await read()).deletion_eligible_at, null);
+  }
+  // The first eligible second crosses the spring gap in New York.
+  await setCreated(Date.parse("2024-02-09T06:59:59Z") / 1000);
+  assert.equal((await read()).deletion_eligible_at, "2024-03-10T03:00:00-04:00");
+  await submit(fixture, id, capability(58), answer("日次処理前"), 201);
+  await fixture.schedule();
+  await dispatch(fixture, `/api/events/${id}`, { status: 404 });
+  console.log("PASS event deletion eligibility, offset, unknown values and access until cleanup");
+}
+
 export async function verifyStagingApi(pool) {
   // First prove that unauthenticated API calls are rejected before DB access.
   const closed = await pool.create({ database: false });
@@ -116,6 +142,7 @@ export async function verifyStagingApi(pool) {
   const retention = await pool.create();
   retention.organizer = await login(retention);
   const retentionDb = retention.db;
+  await checkDeletionTime(retention);
   await createEvent(retention, "retention-old");
   await submit(retention, "retention-old", capability(59), answer("期限切れ"), 201);
   await retentionDb.prepare("UPDATE events SET created_at=0 WHERE id='retention-old'").run();
