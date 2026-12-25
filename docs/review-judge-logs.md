@@ -386,3 +386,18 @@ The follow-up review against `b8e560a` returned three findings: [candidate-sugge
 - R067 **fix**: moved response-matrix suggestion styles to `assets/main.css`, retaining Cloudflare modal styles in `assets/cloud.css`.
 
 The fixes are prepared for commit and verification. This is the second and final autonomous review round under [ADR 0043](ADR/0043-stop-review-follow-up-after-two-rounds.md); no third review is requested.
+
+## PR #42 ローカル先行レビュー（2026-12-25）
+
+[Draft #42](https://github.com/velengel/tsunoru/pull/42) の未コミット差分に対する Hub の一括指摘。GitHub の指摘ではなく個別コメント URL はない。全件の実装と試験は [b9c26d0](https://github.com/velengel/tsunoru/commit/b9c26d0377407f04e40328f06b8373117da222b8)。実装担当の自レビューで R032–034、R040–043、R045–049 を再評価した。最終候補の独立レビューとは区別する。
+
+| 指摘 | 判断・影響 | 根拠・確認範囲 |
+| --- | --- | --- |
+| 1 別タブ・復帰 | 修正。通知だけでは保存拒否や期限切れで一覧が残る。非表示時に隠し、復帰後に本人が同じときだけ再表示する。同じ本人の入力は再読み込みしない。通信障害では隠したまま再確認できる。 | `assets/google-signin.js:6–38`。通知なしで隠れない RED から `test/organizer-return.mjs` の同一・別人・未認証が PASS。Node 上の模擬で、実ブラウザーは別担当。 |
+| 2 操作時の失効 | 修正。入口だけの照合では作成が201になった。本人、セッション、失効、期限を各管理操作と同じ D1 batch で再照合する。削除中に判定が変わらないよう時刻もバッチ単位で固定した。 | Worker `src/organizer_auth.rs:176`、`src/api.rs:104,327,368,410`。回数制限と実処理の間に失効を確定する `test/staging-api.mjs:464` で作成・一覧・削除・回答鍵失効すべて401、行数と対象回答の失効状態は不変。 |
+| 3 編集拒否 | 修正。権限エラーを一律に再送待ちにすると、修正できない。回答鍵失効を403内で区別し、元の回答が残ることと連絡先を示す。変更案は新規回答にしない。 | Worker `src/api.rs:308` と `test/staging-api.mjs` で元の回答保持、`src/cloud/ui.rs:481–507` で再送を表示しない。案内文は `tests/cloud_journey.rs` で確認。 |
+| 4 端末保存障害 | 修正。回答フォームを出せない場合にも、候補日時をフォームから独立して読めるようにした。保存できないまま書き込まない。 | `src/cloud/ui.rs:441–538`、`tests/cloud_journey.rs` の閲覧用日時・保存失敗・破損を確認。ブラウザーでの保存拒否注入は独立試験。 |
+| 5 旧行と復元 | 移行試験は既に対応済み。復元時に取消済みの権限や削除済みの回答が戻り得るため、全セッション失効、秘密値更新、削除・失効再適用を追加。 | `cloud/rust-worker/README.md` 運用手順7。Hub の SQLite 検証に加え、Worker `test/staging-api.mjs:441` が移行 SQL 適用後の旧行保持・404と新規作成・閲覧を確認。実環境復元はしていない。 |
+| 6 実 URL 検証器 | 通信前に停止。旧コードを送信する検証は招待制を確認できず、実セッションの手渡しも避けたい。現行手順を Worker README に記載した。 | `scripts/verify-staging-real-url.mjs`、`test/staging-real-url-smoke.test.mjs`。旧コード指定でも fetch 呼出し0、明示エラー。 |
+
+自レビュー：本人確認だけで回答を返さず、一覧と管理操作で作成者と固有鍵を併用する。画面の保存先は主催者別とし、API は端末の保存先識別子を認証に使わない。公開用資産7件には旧試用経路と招待設定名が含まれなかった。検証結果の区分は [Story 0046](story/0046-invited-pilot.md) に記載した。
