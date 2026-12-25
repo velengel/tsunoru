@@ -1,4 +1,5 @@
 import { FixturePool } from "./test/fixtures.mjs";
+import { verifyDeletedLinks } from "./test/deleted-links.mjs";
 import { verifyStagingApi } from "./test/staging-api.mjs";
 import { verifyStagingSession } from "./test/staging-session.mjs";
 import { verifyStagingAssets } from "./test/staging-assets.mjs";
@@ -15,6 +16,7 @@ process.once("SIGINT", onInterrupt);
 process.once("SIGTERM", onTerminate);
 
 try {
+  await verifyDeletedLinks(pool);
   await verifyStagingSession(pool);
   await verifyStagingApi(pool);
   await verifyStagingAssets(pool);

@@ -401,3 +401,4 @@
 - **リンク共有イベント**：リンクを知る人が登録なしで名前・候補日時・主催者メモを読んで回答できる新規の予定。system synonym: `events.owner_hash IS NOT NULL`。[ADR 0085](ADR/0085-link-visibility.md)
 - **主催者セッション**：本人確認から退場または期限までのログイン状態。管理時には別途イベント固有鍵も要る。system synonym: `organizer_sessions`。[ADR 0086](ADR/0086-revocable-organizer-session.md)
 - **本人確認の再開可能時刻**：D1 復元時、最後に本人確認を受理し得た時刻の上限から、当時受理可能だった最長残存期間が過ぎる時刻。再開判定に使う。現在は T + 43,200 秒。システム上の関連語：ID トークンの有効期限 `exp`、使用済み記録 `nonce_hash`。[ADR 0088](ADR/0088-restore-authentication-window.md)
+- **明示削除の記録**：主催者が削除した予定と同じ共有 URL の再利用を拒むためのハッシュ値。認可には使わない。システム名：`deleted_event_links.id_hash`。[ADR 0090](ADR/0090-deleted-link-digest.md)

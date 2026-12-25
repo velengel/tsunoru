@@ -72,3 +72,33 @@ JSON bodies are limited to 64 KiB while streaming. IDs use 1–64 ASCII letters,
 | `DELETE /api/events/:id` | `x-organizer-capability` | Deletes the event, candidates, responses and answers atomically; success 200 `{deleted:true}`, wrong capability 403 |
 
 Every candidate must be answered exactly once with `available`, `maybe`, or `unavailable`. Display names may repeat; they never identify ownership. D1 keeps capability and normalized payload hashes. Authorization, complete candidate sets and writes are checked within one batch. Competing retries cannot mix answers; a statement failure rolls the whole batch back.
+
+## 明示削除後の共有 URL（上記の移行・復元手順に追加）
+
+主催者本人のセッションと予定固有の鍵で `DELETE /api/events/:id` が成功すると、その ID は再利用できない。以前のタブから同じ作成要求を送っても、別の主催者が同じ ID を指定しても 409 `event_conflict` になる。共有 URL と再度の DELETE は 404。未削除の予定では同じ作成要求の再送は 200 のまま。通信が途切れたときは再作成で削除を確認しない。404 だけでは削除の成立と ID の誤りを区別できない。
+
+### 移行手順
+
+1. 全経路でアクセスを止め、処理中の要求の完了を待つ。対象 DB、復元可能なバックアップ、移行前の表定義と件数を照合する。空の新規 DB は [schema.sql](schema.sql) だけを使う。
+2. 既存 DB は下表の順に移行する。既存の表を削除・再作成しない。部分適用や想定外の定義は停止して調べる。
+
+   | 移行前 | 適用する SQL |
+   | --- | --- |
+   | 招待制より前の旧 staging | [migrate-invited.sql](migrate-invited.sql) を一度だけ適用し、上記の旧行確認後に次の行へ進む |
+   | 招待制対応済み、記録表なし | [migrate-deleted-links.sql](migrate-deleted-links.sql) を一度だけ適用 |
+   | 記録表も導入済み | 適用不要。既存の記録を保全する |
+
+3. 既存の予定・候補・回答・回答選択・セッションの件数が変わらず、記録表が初期スキーマと同じ定義であることを確認する。新設時の記録表は空。導入前の削除は自動で遡れない。信頼できる削除記録があれば下記の復元手順で照合し、不明な ID を推測で登録しない。既存の予定と記録が衝突した場合は削除せず、公開を止めたまま対象を調べる。
+4. 記録表に対応した Worker に全経路を切り替える。表がない場合は作成・削除が失敗する。旧版は記録を照合しないため、混在配信や旧版だけへの切り戻しはしない。切り戻しが必要なら公開を止め、記録を保ったまま対応版で修正する。
+5. 隔離環境で下記の再送確認を済ませる。導入前に記録が失われた ID はこの保護の対象外。新しい DB であっても既存の共有 URL を引き継ぐ場合は復元条件を適用する。
+
+### 記録の保全と復元
+
+`deleted_event_links` には `id_hash` だけを保存する。計算は UTF-8 の `deleted-event-link:v1`、改行 1 文字（LF）、大文字小文字を変えないイベント ID の順に連結し、SHA-256 の結果を小文字の16進数で表す。生の ID、本文、氏名、日時、鍵、利用者識別子は記録に含めない。既知の URL とは照合できるため、保全先もアクセスを制限する。同じ URL を配信できる限り記録は消さず、容量を監視する。ブラウザーの保存内容は変更しない。
+
+この版の明示削除については、上記「D1 復元後の再開条件」手順3の別保管にはハッシュの集合だけを使う。イベント単位の操作時刻や生の ID は不要。別保管は自動ではない。
+
+1. 全経路を止め、処理中の要求が完了した後、**復元で上書きする前に**最新のハッシュ全件を別の保護先に退避し、集合の一致を照合する。復元前の DB が読めず、別保管でも最新分を保証できない場合は再開しない。
+2. 復元先を移行し、退避した集合と復元先の集合の和を重複なく戻す。予定が存在しない ID の記録も必要。保護された環境内で復元した各イベント ID から同じ方法でハッシュを計算し、記録と一致した予定に限り、上記手順3の順で関連行ごと一括で再削除する。生の ID をファイルやログに書き出さない。
+3. 記録の集合が欠けていないこと、復元した予定と記録の重複がゼロであること、対象外の予定・回答に変更がないことを照合する。照合不能なら停止を続ける。ほかの再開条件（セッション失効、本人確認の停止時間、回答鍵失効など）も省略しない。
+4. 隔離した合成データで `npm run check` を実行する。[削除後の再送試験](test/deleted-links.mjs) では、削除後の GET 404 に加え、再送 409、別 ID の作成 201、未削除の再送 200、記録失敗時の取り消しを確認する。実際の復元先の照合はこの試験で代替できない。
