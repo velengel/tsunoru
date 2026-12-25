@@ -1,5 +1,16 @@
 # レビュー判断履歴
 
+## PR #43 初回の独立レビューと Hub の指摘
+
+[PR #43](https://github.com/velengel/tsunoru/pull/43) の [af8d95c](https://github.com/velengel/tsunoru/commit/af8d95cd904c3c1f6e8b3b445d965a6dd4d379e4) に対して Hub から一括で受領した。個別コメントの URL はない。4件とも [432b8cc](https://github.com/velengel/tsunoru/commit/432b8cc4312be9b6ea0192f188435246712e9af9) で修正。以下は実装者の確認で、独立再検査の結果は PR 本文に記録する。
+
+| 指摘 | 判断・根拠 |
+| --- | --- |
+| 1. 演習中断 | 修正。R005・R006 と [ADR 0039](ADR/0039-scope-regression-harness-resources.md) を再評価。取得直後の SIGINT で一時ディレクトリが残り、同期実行中には終了要求を処理できなかった。取得前の監視と所有プロセスの非同期回収に変更。[回帰試験](../cloud/rust-worker/test/friends-release-signals.mjs)で3段階の SIGINT・SIGTERM とコマンド失敗を確認。 |
+| 2. 最後の招待取消 | 修正。空配列なら設定読込で 503 になる。別の招待者が残るときの旧セッションの 401、新規認証の 403 と分けた。[認証実装](../cloud/rust-worker/src/organizer_auth.rs) の 54–55、94–103、157–158、316–317 行を照合。 |
+| 3. D1 初期化 | 修正。固定版 Wrangler 4.129.0 の `wrangler-dist/cli.js` 223374–223415 行で、設定選択だけではローカルに書く分岐を確認。[初回配備の手順](../cloud/rust-worker/friends-release.md)に外部初期化の対象照合と `--remote` を明記。実行はしていない。 |
+| 4. 一人での運用 | 修正。別人の割当や手順ごとの再承認は、資源の照合や削除対応を保証しない。兼任・任意の代行・不在時の停止に改めた。実物照合と、配備だけでは実データを受け付けない条件は維持した。 |
+
 ## PR #43 実利用先の設定作成（自己レビュー）
 
 [PR #43](https://github.com/velengel/tsunoru/pull/43) のローカル判断。外部コメントは対象外。R019、R042 と PR #42 の復元・失効の判断を参照し、初回の空 DB 確認と復元後の削除再適用を分けた。
