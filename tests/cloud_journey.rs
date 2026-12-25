@@ -1,24 +1,28 @@
 use dioxus::prelude::*;
 
 #[test]
-fn limited_entry_explains_the_trial_code_without_account_navigation() {
-    let html = render(|| {
-        rsx! {
-            tsunoru::cloud::ui::TrialCodeForm { busy: false, message: String::new(), on_submit: |_| {} }
-        }
-    });
-    assert!(
-        html.contains("試用コード"),
-        "limited access must ask for the trial code: {html}"
-    );
-    assert!(!html.contains("href=\"/history\""));
-    assert!(html.contains("type=\"password\""));
+fn entry_explains_invitations_and_link_access_without_a_shared_secret() {
+    let html = render(|| rsx! { tsunoru::cloud::ui::AccessEntry {} });
+    for phrase in [
+        "招待",
+        "Google",
+        "架空",
+        "リンクを知る人",
+        "主催者だけ",
+        "登録不要",
+    ] {
+        assert!(html.contains(phrase), "{html}");
+    }
+    assert!(!html.contains("試用コード") && !html.contains("password"));
 }
 
 #[test]
 fn responder_can_choose_each_date_without_exposing_organizer_actions() {
     let html = render(
         || rsx! { tsunoru::cloud::ui::AnswerForm { event: event(), initial: None, busy:false, on_submit: |_|{} } },
+    );
+    assert!(
+        html.contains("架空") && html.contains("リンクを知る人") && html.contains("主催者だけ")
     );
     assert_eq!(html.matches("type=\"radio\"").count(), 6);
     assert!(
@@ -41,6 +45,9 @@ fn shared_link_contains_only_the_event_id_and_manual_copy_fallback() {
     let html =
         dioxus_ssr::render_element(rsx! { tsunoru::cloud::ui::CreatedView { event:event() } });
     assert!(html.contains("value=\"/events/test-event\""));
+    assert!(
+        html.contains("架空") && html.contains("リンクを知る人") && html.contains("主催者だけ")
+    );
     assert!(html.contains("readonly=true") && html.contains("URLをコピー"));
     assert!(!html.contains("capability") && !html.contains("/history"));
 }
@@ -132,11 +139,17 @@ fn lost_creation_response_reloads_the_identical_id_authority_and_payload() {
         },
         accepted: false,
     };
-    save_creation(&store, &record).unwrap();
-    let loaded = load_creation(&store).unwrap().unwrap();
+    save_creation(&store, "scope-a", &record).unwrap();
+    let loaded = load_creation(&store, "scope-a").unwrap().unwrap();
     assert!(loaded == record);
+    assert!(load_creation(&store, "scope-b").unwrap().is_none());
     assert!(
-        load_organizer(&store, &record.request.id)
+        load_organizer(&store, "scope-b", &record.request.id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_organizer(&store, "scope-a", &record.request.id)
             .unwrap()
             .as_deref()
             == Some(&record.request.organizer_capability)
@@ -145,9 +158,9 @@ fn lost_creation_response_reloads_the_identical_id_authority_and_payload() {
     let mut later = record.clone();
     later.request.id = "c".repeat(64);
     later.request.organizer_capability = "d".repeat(64);
-    save_creation(&store, &later).unwrap();
+    save_creation(&store, "scope-a", &later).unwrap();
     assert!(
-        load_organizer(&store, &record.request.id)
+        load_organizer(&store, "scope-a", &record.request.id)
             .unwrap()
             .as_deref()
             == Some(&record.request.organizer_capability)
@@ -159,6 +172,7 @@ fn storage_failure_does_not_replace_the_durable_pending_operation() {
     use tsunoru::cloud::*;
     let store = MemoryStore::default();
     let record = ResponseRecord {
+        revoked: false,
         event_id: "test-event".into(),
         capability: "a".repeat(64),
         answer: Answer {
@@ -183,6 +197,7 @@ fn response_reload_preserves_the_accepted_marker_and_rejects_corrupt_storage() {
     use tsunoru::cloud::*;
     let store = MemoryStore::default();
     let record = ResponseRecord {
+        revoked: false,
         event_id: "test-event".into(),
         capability: "a".repeat(64),
         answer: Answer {
@@ -200,7 +215,12 @@ fn response_reload_preserves_the_accepted_marker_and_rejects_corrupt_storage() {
         .values
         .borrow_mut()
         .insert("tsunoru.cloud.creation.v1".into(), "{broken".into());
-    assert!(load_creation(&store).is_err());
+    assert!(load_creation(&store, "scope-a").unwrap().is_none());
+    store
+        .values
+        .borrow_mut()
+        .insert(creation_key("scope-a"), "{broken".into());
+    assert!(load_creation(&store, "scope-a").is_err());
 }
 
 #[test]
@@ -232,4 +252,22 @@ fn answers_and_result_columns_match_candidate_ids_instead_of_response_order() {
     let mut extra = choices;
     extra.insert("foreign".into(), Unavailable);
     assert!(Answer::prepare(&event, "私", &extra).is_err());
+}
+
+#[test]
+fn read_only_details_include_the_dates_without_an_editable_form() {
+    let html =
+        dioxus_ssr::render_element(rsx! { tsunoru::cloud::ui::EventDetails { event:event() } });
+    assert!(html.contains("2026年9月15日 19:00") && html.contains("2026年9月16日 19:00"));
+    assert!(!html.contains("回答を送る"));
+}
+
+#[test]
+fn revoked_edit_explains_the_original_and_who_to_contact() {
+    let error = tsunoru::cloud::api::ApiError {
+        status: 403,
+        code: "response_revoked".into(),
+    };
+    let message = error.message();
+    assert!(message.contains("元の回答") && message.contains("主催者") && message.contains("再送"));
 }

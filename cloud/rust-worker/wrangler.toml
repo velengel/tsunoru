@@ -36,7 +36,7 @@ crons = ["0 3 * * *"]
 
 [env.staging.vars]
 APP_ORIGIN = "https://staging.tsunoru.velengel.com"
-# Set GOOGLE_CLIENT_ID in the deployment environment when enabling organizer Google auth.
+# Organizer access requires GOOGLE_CLIENT_ID and the two Worker secrets in README.md.
 
 [[env.staging.d1_databases]]
 binding = "DB"

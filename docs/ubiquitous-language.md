@@ -396,3 +396,8 @@
 
 - **Worker request policy**：Worker の route 入口で、認可方式・rate limit・Origin などを handler 実行前に判定する横断処理。個々のイベント／回答 handler と分離して扱う。参照: [ADR 0083](ADR/0083-separate-worker-responsibilities.md)。
 - **実 URL smoke 検証**：配置済み staging URL に対し、主要 API 導線を短時間で作成から削除まで再実行する検証。system synonym: real-URL smoke verifier。参照: [ADR 0082](ADR/0082-re-runnable-staging-real-url-smoke.md)。
+
+- **招待主催者**：Google 本人確認後、作成を許可された人。Worker のみで Google のアカウント識別子（sub）を照合する。system synonym: `INVITED_GOOGLE_SUBS`。[ADR 0084](ADR/0084-invited-organizers.md)
+- **リンク共有イベント**：リンクを知る人が登録なしで名前・候補日時・主催者メモを読んで回答できる新規の予定。system synonym: `events.owner_hash IS NOT NULL`。[ADR 0085](ADR/0085-link-visibility.md)
+- **主催者セッション**：本人確認から退場または期限までのログイン状態。管理時には別途イベント固有鍵も要る。system synonym: `organizer_sessions`。[ADR 0086](ADR/0086-revocable-organizer-session.md)
+- **本人確認の再開可能時刻**：D1 復元時、最後に本人確認を受理し得た時刻の上限から、当時受理可能だった最長残存期間が過ぎる時刻。再開判定に使う。現在は T + 43,200 秒。システム上の関連語：ID トークンの有効期限 `exp`、使用済み記録 `nonce_hash`。[ADR 0088](ADR/0088-restore-authentication-window.md)

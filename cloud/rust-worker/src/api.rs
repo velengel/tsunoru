@@ -1,4 +1,5 @@
 use super::*;
+use crate::organizer_auth::Organizer;
 use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
 use chrono_tz::Tz;
 use serde::Deserialize;
@@ -100,7 +101,11 @@ fn datetime_valid(candidate: &Candidate, time_zone: Tz) -> bool {
             .is_some()
 }
 
-pub(super) async fn create_event(request: &mut Request, env: &Env) -> ApiResult<Response> {
+pub(super) async fn create_event(
+    request: &mut Request,
+    env: &Env,
+    owner: &Organizer,
+) -> ApiResult<Response> {
     let mut input: NewEvent = body(request).await?;
     input.name = input.name.trim().to_owned();
     input.organizer_note = input
@@ -158,13 +163,17 @@ pub(super) async fn create_event(request: &mut Request, env: &Env) -> ApiResult<
     // changes() refers to the immediately preceding statement in this atomic batch.
     // An ID conflict must not append candidates to another organizer's event.
     let created_at = (Date::now().as_millis() / 1_000).to_string();
-    let result = db.batch(vec![
-        db.prepare("INSERT INTO events(id,name,organizer_note,time_zone,organizer_capability_hash,creation_payload_hash,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO NOTHING")
-            .bind(&[input.id.clone().into(), input.name.clone().into(), input.organizer_note.clone().map_or(JsValue::NULL, Into::into), input.time_zone.clone().into(), capability_hash.clone().into(), payload_hash.clone().into(), created_at.into()])?,
-        db.prepare("INSERT INTO candidates(event_id,id,local_date,local_time) SELECT ?1,json_extract(value,'$.id'),json_extract(value,'$.local_date'),json_extract(value,'$.local_time') FROM json_each(?2) WHERE changes() = 1")
-            .bind(&[input.id.clone().into(), candidates.into()])?,
-        db.prepare("SELECT id,name FROM events WHERE id=?1 AND organizer_capability_hash=?2 AND creation_payload_hash=?3")
-            .bind(&[input.id.into(), capability_hash.into(), payload_hash.into()])?,
+    let result = owner.batch(&db, vec![
+        ("INSERT INTO events(id,name,organizer_note,time_zone,organizer_capability_hash,creation_payload_hash,created_at,owner_hash)
+          SELECT ?,?,?,?,?,?,?,owner_hash FROM active WHERE true ON CONFLICT(id) DO NOTHING",
+         vec![input.id.clone().into(), input.name.clone().into(), input.organizer_note.clone().map_or(JsValue::NULL, Into::into),
+              input.time_zone.into(), capability_hash.clone().into(), payload_hash.clone().into(), created_at.into()]),
+        ("INSERT INTO candidates(event_id,id,local_date,local_time)
+          SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.local_date'),json_extract(value,'$.local_time')
+          FROM json_each(?), active WHERE changes() = 1",
+         vec![input.id.clone().into(), candidates.into()]),
+        ("SELECT id,name FROM events WHERE id=? AND organizer_capability_hash=? AND creation_payload_hash=? AND owner_hash=(SELECT owner_hash FROM active)",
+         vec![input.id.into(), capability_hash.into(), payload_hash.into()]),
     ]).await?;
     let saved = result[2]
         .results::<PublicEvent>()?
@@ -182,13 +191,13 @@ pub(super) async fn create_event(request: &mut Request, env: &Env) -> ApiResult<
 pub(super) async fn get_event(id: &str, env: &Env) -> ApiResult<Response> {
     let db = env.d1("DB")?;
     let event: EventMetadata = db
-        .prepare("SELECT id,name,organizer_note,time_zone FROM events WHERE id=?1")
+        .prepare("SELECT id,name,organizer_note,time_zone FROM events WHERE id=?1 AND owner_hash IS NOT NULL")
         .bind(&[id.into()])?
         .first(None)
         .await?
         .ok_or(ApiError::new(404, "event_not_found"))?;
     let candidates: Vec<Candidate> = db
-        .prepare("SELECT id,local_date,local_time FROM candidates WHERE event_id=?1 ORDER BY id")
+        .prepare("SELECT id,local_date,local_time FROM candidates WHERE event_id=?1 AND EXISTS(SELECT 1 FROM events WHERE id=?1 AND owner_hash IS NOT NULL) ORDER BY id")
         .bind(&[id.into()])?
         .all()
         .await?
@@ -242,11 +251,11 @@ pub(super) async fn submit_response(
     let db = env.d1("DB")?;
     let result = db.batch(vec![
         // Check the candidate set in the same transaction as the answer insert.
-        // Unique capability + no update makes identical and competing retries safe.
+        // Apply the visibility guard to each edit, including existing response keys.
         db.prepare(r#"
             INSERT INTO responses(event_id,response_capability_hash,respondent_name,payload_hash)
             SELECT ?1,?2,?3,?4
-            WHERE EXISTS(SELECT 1 FROM events WHERE id=?1)
+            WHERE EXISTS(SELECT 1 FROM events WHERE id=?1 AND owner_hash IS NOT NULL)
               AND (SELECT COUNT(*) FROM candidates WHERE event_id=?1)=json_array_length(?5)
               AND NOT EXISTS(
                 SELECT 1 FROM json_each(?5) AS choice
@@ -256,7 +265,7 @@ pub(super) async fn submit_response(
             ON CONFLICT(response_capability_hash) DO NOTHING
         "#).bind(&[id.into(),capability_hash.clone().into(),input.respondent_name.clone().into(),payload_hash.clone().into(),choices.clone().into()])?,
         db.prepare(r#"DELETE FROM answers
-            WHERE event_id=?1
+            WHERE event_id=?1 AND EXISTS(SELECT 1 FROM events WHERE id=?1 AND owner_hash IS NOT NULL)
               AND response_id IN (SELECT id FROM responses WHERE event_id=?1 AND response_capability_hash=?2 AND revoked_at IS NULL)
               AND (SELECT COUNT(*) FROM candidates WHERE event_id=?1)=json_array_length(?3)
               AND NOT EXISTS(
@@ -267,6 +276,7 @@ pub(super) async fn submit_response(
         "#).bind(&[id.into(),capability_hash.clone().into(),choices.clone().into()])?,
         db.prepare(r#"UPDATE responses SET respondent_name=?3,payload_hash=?4
             WHERE event_id=?1 AND response_capability_hash=?2 AND revoked_at IS NULL
+              AND EXISTS(SELECT 1 FROM events WHERE id=?1 AND owner_hash IS NOT NULL)
               AND (SELECT COUNT(*) FROM candidates WHERE event_id=?1)=json_array_length(?5)
               AND NOT EXISTS(
                 SELECT 1 FROM json_each(?5) AS choice
@@ -278,12 +288,13 @@ pub(super) async fn submit_response(
             INSERT INTO answers(event_id,response_id,candidate_id,availability)
             SELECT r.event_id,r.id,json_extract(choice.value,'$.candidate_id'),json_extract(choice.value,'$.availability')
             FROM responses r,json_each(?4) AS choice
-            WHERE r.event_id=?1 AND r.response_capability_hash=?2 AND r.payload_hash=?3 AND r.revoked_at IS NULL
+            WHERE EXISTS(SELECT 1 FROM events WHERE id=?1 AND owner_hash IS NOT NULL)
+              AND r.event_id=?1 AND r.response_capability_hash=?2 AND r.payload_hash=?3 AND r.revoked_at IS NULL
             ON CONFLICT(response_id,candidate_id) DO NOTHING
         "#).bind(&[id.into(),capability_hash.clone().into(),payload_hash.clone().into(),choices.into()])?,
-        db.prepare("SELECT id,event_id,payload_hash,revoked_at FROM responses WHERE response_capability_hash=?1")
+        db.prepare("SELECT id,event_id,payload_hash,revoked_at FROM responses WHERE response_capability_hash=?1 AND EXISTS(SELECT 1 FROM events WHERE id=responses.event_id AND owner_hash IS NOT NULL)")
             .bind(&[capability_hash.into()])?,
-        db.prepare("SELECT id,name FROM events WHERE id=?1").bind(&[id.into()])?,
+        db.prepare("SELECT id,name FROM events WHERE id=?1 AND owner_hash IS NOT NULL").bind(&[id.into()])?,
     ]).await?;
     if result[5].results::<PublicEvent>()?.is_empty() {
         return Err(ApiError::new(404, "event_not_found"));
@@ -294,7 +305,7 @@ pub(super) async fn submit_response(
         .next()
         .ok_or(ApiError::new(400, "candidate_set_mismatch"))?;
     if saved.revoked_at.is_some() {
-        return Err(ApiError::new(403, "forbidden"));
+        return Err(ApiError::new(403, "response_revoked"));
     }
     if saved.event_id != id || saved.payload_hash != payload_hash {
         return Err(ApiError::new(409, "response_conflict"));
@@ -310,37 +321,32 @@ pub(super) async fn submit_response(
     )
 }
 
+const OWNED_EVENT: &str = "SELECT id,name FROM events
+    WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active)";
+
 pub(super) async fn revoke_response(
     event_id: &str,
     response_id: &str,
     request: &Request,
     env: &Env,
+    owner: &Organizer,
 ) -> ApiResult<Response> {
     let capability = header_capability(request, "x-organizer-capability")?;
     let capability_hash = hash(&capability);
     let db = env.d1("DB")?;
-    let authorized = db
-        .prepare("SELECT id,name FROM events WHERE id=?1 AND organizer_capability_hash=?2")
-        .bind(&[event_id.into(), capability_hash.clone().into()])?
-        .first::<PublicEvent>(None)
-        .await?;
-    if authorized.is_none() {
+    let result = owner.batch(&db, vec![
+        (OWNED_EVENT, vec![event_id.into(),capability_hash.clone().into()]),
+        ("UPDATE responses SET revoked_at=COALESCE(revoked_at,unixepoch())
+          WHERE event_id=? AND id=? AND EXISTS(SELECT 1 FROM events
+              WHERE id=responses.event_id AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active))",
+         vec![event_id.into(),response_id.into(),capability_hash.into()]),
+    ]).await?;
+    if result[0].results::<PublicEvent>()?.is_empty() {
         return Err(ApiError::new(403, "forbidden"));
     }
-    let response = db
-        .prepare(
-            "SELECT id,event_id,payload_hash,revoked_at FROM responses WHERE id=?1 AND event_id=?2",
-        )
-        .bind(&[response_id.into(), event_id.into()])?
-        .first::<StoredResponse>(None)
-        .await?;
-    if response.is_none() {
+    if result[1].meta()?.and_then(|m| m.changes) != Some(1) {
         return Err(ApiError::new(404, "response_not_found"));
     }
-    db.prepare("UPDATE responses SET revoked_at=CAST(strftime('%s','now') AS INTEGER) WHERE id=?1 AND event_id=?2 AND revoked_at IS NULL")
-        .bind(&[response_id.into(), event_id.into()])?
-        .run()
-        .await?;
     json_response(200, &json!({"revoked": true}))
 }
 
@@ -359,33 +365,28 @@ struct ResponseView {
     availabilities: Vec<Selection>,
 }
 
-pub(super) async fn get_responses(id: &str, request: &Request, env: &Env) -> ApiResult<Response> {
+pub(super) async fn get_responses(
+    id: &str,
+    request: &Request,
+    env: &Env,
+    owner: &Organizer,
+) -> ApiResult<Response> {
     let capability = header_capability(request, "x-organizer-capability")?;
     let db = env.d1("DB")?;
     let capability_hash = hash(&capability);
-    let authorized = db
-        .prepare("SELECT id,name FROM events WHERE id=?1 AND organizer_capability_hash=?2")
-        .bind(&[id.into(), capability_hash.clone().into()])?
-        .first::<PublicEvent>(None)
-        .await?;
-    if authorized.is_none() {
+    let params = vec![id.into(), capability_hash.into()];
+    let result = owner.batch(&db, vec![
+        (OWNED_EVENT, params.clone()),
+        ("SELECT r.id AS response_id,r.respondent_name,a.candidate_id,a.availability
+          FROM responses r JOIN answers a ON a.response_id=r.id AND a.event_id=r.event_id
+          JOIN events e ON e.id=r.event_id
+          WHERE e.id=? AND e.organizer_capability_hash=? AND e.owner_hash=(SELECT owner_hash FROM active)
+          ORDER BY r.id,a.candidate_id", params),
+    ]).await?;
+    if result[0].results::<PublicEvent>()?.is_empty() {
         return Err(ApiError::new(403, "forbidden"));
     }
-    // Re-check authorization in the data query; never project hashes or credentials.
-    let rows = db
-        .prepare(
-            r#"
-        SELECT r.id AS response_id,r.respondent_name,a.candidate_id,a.availability
-        FROM responses r JOIN answers a ON a.response_id=r.id AND a.event_id=r.event_id
-        JOIN events e ON e.id=r.event_id
-        WHERE e.id=?1 AND e.organizer_capability_hash=?2
-        ORDER BY r.id,a.candidate_id
-    "#,
-        )
-        .bind(&[id.into(), capability_hash.into()])?
-        .all()
-        .await?
-        .results::<AnswerRow>()?;
+    let rows = result[1].results::<AnswerRow>()?;
     let mut responses = BTreeMap::<String, ResponseView>::new();
     for row in rows {
         let response = responses
@@ -406,49 +407,31 @@ pub(super) async fn get_responses(id: &str, request: &Request, env: &Env) -> Api
     )
 }
 
-pub(super) async fn delete_event(id: &str, request: &Request, env: &Env) -> ApiResult<Response> {
+pub(super) async fn delete_event(
+    id: &str,
+    request: &Request,
+    env: &Env,
+    owner: &Organizer,
+) -> ApiResult<Response> {
     let capability = header_capability(request, "x-organizer-capability")?;
     let capability_hash = hash(&capability);
     let db = env.d1("DB")?;
-    let authorized = db
-        .prepare("SELECT id,name FROM events WHERE id=?1 AND organizer_capability_hash=?2")
-        .bind(&[id.into(), capability_hash.clone().into()])?
-        .first::<PublicEvent>(None)
-        .await?;
-    if authorized.is_none() {
-        let exists = db
-            .prepare("SELECT id,name FROM events WHERE id=?1")
-            .bind(&[id.into()])?
-            .first::<PublicEvent>(None)
-            .await?;
-        return Err(if exists.is_some() {
-            ApiError::new(403, "forbidden")
-        } else {
-            ApiError::new(404, "event_not_found")
-        });
+    let params = vec![id.into(), capability_hash.into()];
+    let result = owner.batch(&db, vec![
+        ("SELECT id,name FROM events WHERE id=? AND owner_hash IS NOT NULL AND EXISTS(SELECT 1 FROM active)",vec![id.into()]),
+        (OWNED_EVENT, params.clone()),
+        ("DELETE FROM answers WHERE event_id IN (SELECT id FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active))", params.clone()),
+        ("DELETE FROM responses WHERE event_id IN (SELECT id FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active))", params.clone()),
+        ("DELETE FROM candidates WHERE event_id IN (SELECT id FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active))", params.clone()),
+        ("DELETE FROM events WHERE id=? AND organizer_capability_hash=? AND owner_hash=(SELECT owner_hash FROM active)", params),
+    ]).await?;
+    if result[0].results::<PublicEvent>()?.is_empty() {
+        return Err(ApiError::new(404, "event_not_found"));
     }
-    // Delete the complete event graph in one atomic batch. Every statement
-    // repeats the owner check so a future concurrent change cannot broaden
-    // the deletion target.
-    let result = db
-        .batch(vec![
-            db.prepare(
-                "DELETE FROM answers WHERE event_id=?1 AND EXISTS (SELECT 1 FROM events WHERE id=?1 AND organizer_capability_hash=?2)",
-            )
-            .bind(&[id.into(), capability_hash.clone().into()])?,
-            db.prepare(
-                "DELETE FROM responses WHERE event_id=?1 AND EXISTS (SELECT 1 FROM events WHERE id=?1 AND organizer_capability_hash=?2)",
-            )
-            .bind(&[id.into(), capability_hash.clone().into()])?,
-            db.prepare(
-                "DELETE FROM candidates WHERE event_id=?1 AND EXISTS (SELECT 1 FROM events WHERE id=?1 AND organizer_capability_hash=?2)",
-            )
-            .bind(&[id.into(), capability_hash.clone().into()])?,
-            db.prepare("DELETE FROM events WHERE id=?1 AND organizer_capability_hash=?2")
-                .bind(&[id.into(), capability_hash.into()])?,
-        ])
-        .await?;
-    let deleted = result[3]
+    if result[1].results::<PublicEvent>()?.is_empty() {
+        return Err(ApiError::new(403, "forbidden"));
+    }
+    let deleted = result[5]
         .meta()?
         .and_then(|meta| meta.changes)
         .unwrap_or_default();

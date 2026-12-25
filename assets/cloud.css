@@ -24,3 +24,9 @@ html, body { min-width: 0; }
   .cloud-create { gap: 1.5rem; }
   .cloud-access { padding: 1rem; }
 }
+
+.cloud-header { flex-wrap: wrap; }
+.cloud-access, .google-signin-button { min-width: 0; overflow-wrap: anywhere; }
+.sharing-notice { line-height: 1.7; border-inline-start: 3px solid #64816a; padding-inline-start: .85rem; }
+.sharing-notice strong { display: block; }
+.cloud-shell [hidden] { display: none !important; }

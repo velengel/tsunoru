@@ -7,7 +7,6 @@ mod organizer_auth;
 mod policy;
 mod responses;
 mod route;
-mod session;
 
 use futures_util::StreamExt;
 use serde::{Serialize, de::DeserializeOwned};
@@ -28,7 +27,7 @@ struct ApiError {
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
 impl ApiError {
-    fn new(status: u16, code: &'static str) -> Self {
+    const fn new(status: u16, code: &'static str) -> Self {
         Self {
             status,
             code,
@@ -193,8 +192,9 @@ async fn cleanup_expired(env: &Env, now: u64) -> Result<()> {
             .bind(&[cutoff.clone().into()])?,
         db.prepare("DELETE FROM candidates WHERE event_id IN (SELECT id FROM events WHERE created_at IS NOT NULL AND created_at < ?1)")
             .bind(&[cutoff.clone().into()])?,
-        db.prepare("DELETE FROM events WHERE created_at IS NOT NULL AND created_at < ?1")
+        db.prepare(cleanup::EVENT_RETENTION_SQL)
             .bind(&[cutoff.into()])?,
+        db.prepare("DELETE FROM organizer_sessions WHERE expires_at <= ?1").bind(&[now.to_string().into()])?,
         db.prepare("DELETE FROM rate_limits WHERE window_start < ?1")
             .bind(&[rate_cutoff.into()])?,
     ]).await?;
@@ -213,7 +213,7 @@ async fn route(mut request: Request, env: Env) -> ApiResult<Response> {
     if path == "/health" && method == Method::Get {
         return json_response(200, &json!({"status": "ok", "runtime": "rust-worker"}));
     }
-    if !path.starts_with("/api/") {
+    if route::route(&path).is_none() {
         if matches!(method, Method::Get | Method::Head) {
             return Ok(Response::try_from(
                 env.assets("ASSETS")?.fetch_request(request).await?,
@@ -221,48 +221,35 @@ async fn route(mut request: Request, env: Env) -> ApiResult<Response> {
         }
         return Err(ApiError::new(404, "not_found"));
     }
-    if path == "/api/staging/session" {
-        return session::route(&mut request, &env).await;
-    }
+    policy::check_origin(&request, &env)?;
     if path == "/api/organizer/session" {
         return organizer_auth::route(&mut request, &env).await;
     }
     if path == "/api/organizer/config" && method == Method::Get {
-        let client_id = env.var("GOOGLE_CLIENT_ID")?.to_string();
-        return json_response(200, &json!({"client_id": client_id}));
+        return organizer_auth::Config::read(&env)?.public();
     }
     let segments: Vec<_> = path.split('/').collect();
-    let google_enabled = env
-        .var("GOOGLE_CLIENT_ID")
-        .map(|v| !v.to_string().trim().is_empty())
-        .unwrap_or(false);
-    policy::authorize(&request, &env, &method, &segments, google_enabled)?;
+    let organizer = policy::authorize(&request, &env, &method, &segments).await?;
+    let owner = || organizer.as_ref().ok_or(ApiError::new(401, "unauthorized"));
     let operation = policy::operation(&method, &segments);
     if let Some(operation) = operation {
         enforce_rate_limit(&request, &env, operation).await?;
     }
     match (method, segments.as_slice()) {
-        (Method::Post, ["", "api", "events"]) => events::create_event(&mut request, &env).await,
+        (Method::Post, ["", "api", "events"]) => {
+            events::create_event(&mut request, &env, owner()?).await
+        }
         (Method::Get, ["", "api", "events", id]) if identifier_valid(id) => {
             events::get_event(id, &env).await
         }
         (Method::Post, ["", "api", "events", id, "responses"]) if identifier_valid(id) => {
-            if google_enabled {
-                let origin = env
-                    .var("APP_ORIGIN")
-                    .map_err(|_| ApiError::new(503, "auth_unavailable"))?
-                    .to_string();
-                if request.headers().get("origin")?.as_deref() != Some(&origin) {
-                    return Err(ApiError::new(403, "origin_forbidden"));
-                }
-            }
             responses::submit_response(id, &mut request, &env).await
         }
         (Method::Get, ["", "api", "events", id, "responses"]) if identifier_valid(id) => {
-            responses::get_responses(id, &request, &env).await
+            responses::get_responses(id, &request, &env, owner()?).await
         }
         (Method::Delete, ["", "api", "events", id]) if identifier_valid(id) => {
-            events::delete_event(id, &request, &env).await
+            events::delete_event(id, &request, &env, owner()?).await
         }
         (
             Method::Delete,
@@ -276,7 +263,7 @@ async fn route(mut request: Request, env: Env) -> ApiResult<Response> {
                 "capability",
             ],
         ) if identifier_valid(event_id) && identifier_valid(response_id) => {
-            responses::revoke_response(event_id, response_id, &request, &env).await
+            responses::revoke_response(event_id, response_id, &request, &env, owner()?).await
         }
         _ => Err(ApiError::new(404, "not_found")),
     }
@@ -309,8 +296,5 @@ pub async fn fetch(request: Request, env: Env, _ctx: Context) -> Result<Response
         .set("Referrer-Policy", "no-referrer")?;
     response.headers_mut().set("X-Frame-Options", "DENY")?;
     response.headers_mut().set("Content-Security-Policy", "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client 'wasm-unsafe-eval'; frame-src https://accounts.google.com/gsi/; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data:; connect-src 'self' https://accounts.google.com/gsi/; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")?;
-    if response.status_code() == 401 {
-        response.headers_mut().set("WWW-Authenticate", "Bearer")?;
-    }
     Ok(response)
 }

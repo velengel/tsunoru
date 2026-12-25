@@ -1,3 +1,4 @@
+use crate::{enforce_rate_limit, hash};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use rsa::signature::Verifier;
@@ -5,10 +6,10 @@ use rsa::{
     BigUint, RsaPublicKey,
     pkcs1v15::{Signature, VerifyingKey},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::Sha256;
-use subtle::ConstantTimeEq;
-use worker::{Date, Env, Fetch, Method, Request, Response};
+use worker::wasm_bindgen::JsValue;
+use worker::{D1Database, D1Result, Date, Env, Fetch, Method, Request, Response};
 
 use crate::{ApiError, ApiResult, body, capability_valid, json_response, valid_origin};
 
@@ -46,32 +47,166 @@ struct Jwk {
     e: String,
 }
 
-#[derive(Serialize)]
-struct Session {
-    authenticated: bool,
-}
-
 fn now() -> u64 {
     Date::now().as_millis() / 1_000
 }
 
-fn config(env: &Env) -> ApiResult<(String, String, String)> {
-    let client = env
-        .var("GOOGLE_CLIENT_ID")
-        .map_err(|_| ApiError::new(503, "auth_unavailable"))?
-        .to_string();
-    let secret = env
-        .secret("ORGANIZER_SESSION_SECRET")
-        .map_err(|_| ApiError::new(503, "auth_unavailable"))?
-        .to_string();
-    let origin = env
-        .var("APP_ORIGIN")
-        .map_err(|_| ApiError::new(503, "auth_unavailable"))?
-        .to_string();
-    if client.is_empty() || !capability_valid(&secret) || !valid_origin(&origin) {
-        return Err(ApiError::new(503, "auth_unavailable"));
+const UNAVAILABLE: ApiError = ApiError::new(503, "auth_unavailable");
+const UNAUTHORIZED: ApiError = ApiError::new(401, "unauthorized");
+
+pub(crate) struct Config {
+    client: String,
+    secret: String,
+    origin: String,
+    owners: Vec<String>,
+}
+
+fn owner_hash(subject: &str) -> String {
+    hash(&format!("google-sub:v1\n{subject}"))
+}
+
+impl Config {
+    pub(crate) fn read(env: &Env) -> ApiResult<Self> {
+        let client = env
+            .var("GOOGLE_CLIENT_ID")
+            .map_err(|_| UNAVAILABLE)?
+            .to_string();
+        let origin = env.var("APP_ORIGIN").map_err(|_| UNAVAILABLE)?.to_string();
+        let secret = env
+            .secret("ORGANIZER_SESSION_SECRET")
+            .map_err(|_| UNAVAILABLE)?
+            .to_string();
+        let list = env
+            .secret("INVITED_GOOGLE_SUBS")
+            .map_err(|_| UNAVAILABLE)?
+            .to_string();
+        let subjects: Vec<String> = serde_json::from_str(&list).map_err(|_| UNAVAILABLE)?;
+        let client_valid = client
+            .strip_suffix(".apps.googleusercontent.com")
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id.len() <= 255
+                    && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            });
+        if !client_valid
+            || !capability_valid(&secret)
+            || !valid_origin(&origin)
+            || subjects.is_empty()
+            || subjects.iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 255
+                    || !s
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(Self {
+            client,
+            origin,
+            secret,
+            owners: subjects.iter().map(|s| owner_hash(s)).collect(),
+        })
     }
-    Ok((client, secret, origin))
+
+    pub(crate) fn public(&self) -> ApiResult<Response> {
+        json_response(200, &serde_json::json!({"client_id": self.client}))
+    }
+
+    fn digest(&self, purpose: &str, value: &str) -> ApiResult<String> {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(self.secret.as_bytes()).map_err(|_| UNAVAILABLE)?;
+        mac.update(
+            format!(
+                "tsunoru-organizer:v2\n{}\n{}\n{purpose}\n{value}",
+                self.origin, self.client
+            )
+            .as_bytes(),
+        );
+        Ok(format!("{:x}", mac.finalize().into_bytes()))
+    }
+
+    fn session_hash(&self, request: &Request) -> ApiResult<Option<String>> {
+        let cookies = request.headers().get("cookie")?.unwrap_or_default();
+        let mut values = cookies.split(';').filter_map(|entry| {
+            let (name, value) = entry.trim().split_once('=')?;
+            (name == COOKIE).then_some(value)
+        });
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() {
+            return Err(UNAUTHORIZED);
+        }
+        let Some(key) = value.strip_prefix("v2.").filter(|k| capability_valid(k)) else {
+            return Ok(None);
+        };
+        self.digest("session", key).map(Some)
+    }
+
+    pub(crate) async fn authorize(&self, request: &Request, env: &Env) -> ApiResult<Organizer> {
+        let session = self.session_hash(request)?.ok_or(UNAUTHORIZED)?;
+        #[derive(Deserialize)]
+        struct Row {
+            owner_hash: String,
+        }
+        let row = env.d1("DB")?.prepare("SELECT owner_hash FROM organizer_sessions WHERE session_hash=?1 AND revoked=0 AND expires_at>?2")
+            .bind(&[session.as_str().into(), now().to_string().into()])?
+            .first::<Row>(None).await?.ok_or(UNAUTHORIZED)?;
+        if !self.owners.contains(&row.owner_hash) {
+            return Err(UNAUTHORIZED);
+        }
+        Ok(Organizer {
+            owner: row.owner_hash,
+            session,
+        })
+    }
+}
+
+pub(crate) struct Organizer {
+    owner: String,
+    session: String,
+}
+
+impl Organizer {
+    // Ingress authentication can be stale by the time a body has been read.
+    // Use one cutoff and the same transactional session snapshot for the entire
+    // graph. Every write selects from active or compares against its owner.
+    pub(crate) async fn batch(
+        &self,
+        db: &D1Database,
+        operations: Vec<(&str, Vec<JsValue>)>,
+    ) -> ApiResult<Vec<D1Result>> {
+        const ACTIVE: &str = "WITH active AS (
+            SELECT owner_hash FROM organizer_sessions
+            WHERE session_hash=? AND owner_hash=? AND revoked=0 AND expires_at>?
+        )";
+        let args = [
+            self.session.as_str().into(),
+            self.owner.as_str().into(),
+            now().to_string().into(),
+        ];
+        let mut statements = vec![
+            db.prepare(format!("{ACTIVE} SELECT 1 AS ok FROM active"))
+                .bind(&args)?,
+        ];
+        for (sql, params) in operations {
+            let mut values = args.to_vec();
+            values.extend(params);
+            statements.push(db.prepare(format!("{ACTIVE} {sql}")).bind(&values)?);
+        }
+        let mut result = db.batch(statements).await?;
+        if result.remove(0).results::<serde_json::Value>()?.is_empty() {
+            return Err(UNAUTHORIZED);
+        }
+        Ok(result)
+    }
+
+    // A separate, non-authorizing browser partition; never return the DB owner key.
+    pub(crate) fn storage_scope(&self) -> String {
+        hash(&format!("creation-storage:v2\n{}", self.owner))
+    }
 }
 
 fn parse_token(token: &str) -> ApiResult<(&str, &str, &str)> {
@@ -96,6 +231,7 @@ fn verify_claims_at(
         || claims.sub.is_empty()
         || claims.sub.len() > 255
         || claims.exp <= current_time
+        || claims.exp > current_time + LIFETIME_SECONDS
         || claims.nonce.as_deref() != Some(nonce)
     {
         return Err(ApiError::new(401, "invalid_identity"));
@@ -166,103 +302,51 @@ async fn verify_id_token(token: &str, client_id: &str, nonce: &str) -> ApiResult
     verify_claims(claims, client_id, nonce)
 }
 
-fn cookie(secret: &str, subject: &str) -> ApiResult<String> {
-    let expiry = now() + LIFETIME_SECONDS;
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-        .map_err(|_| ApiError::new(503, "auth_unavailable"))?;
-    mac.update(format!("tsunoru-organizer:v1\n{subject}\n{expiry}").as_bytes());
-    let sig = mac
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let encoded_subject = URL_SAFE_NO_PAD.encode(subject.as_bytes());
-    Ok(format!(
-        "{COOKIE}=v2.{expiry}.{encoded_subject}.{sig}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={LIFETIME_SECONDS}"
-    ))
-}
-
-pub(crate) fn authorize(request: &Request, env: &Env) -> ApiResult<()> {
-    let (_, secret, _) = config(env)?;
-    let value = request
-        .headers()
-        .get("cookie")?
-        .ok_or(ApiError::new(401, "unauthorized"))?;
-    let prefix = format!("{COOKIE}=v2.");
-    let raw = value
-        .split(';')
-        .find_map(|v| v.trim().strip_prefix(&prefix))
-        .ok_or(ApiError::new(401, "unauthorized"))?;
-    let fields: Vec<_> = raw.split('.').collect();
-    let [expiry, encoded_subject, signature] = fields.as_slice() else {
-        return Err(ApiError::new(401, "unauthorized"));
-    };
-    let expiry: u64 = expiry
-        .parse()
-        .map_err(|_| ApiError::new(401, "unauthorized"))?;
-    if expiry <= now() || expiry > now() + LIFETIME_SECONDS || signature.len() != 64 {
-        return Err(ApiError::new(401, "unauthorized"));
-    }
-    let subject = URL_SAFE_NO_PAD
-        .decode(encoded_subject)
-        .map_err(|_| ApiError::new(401, "unauthorized"))?;
-    let subject = String::from_utf8(subject).map_err(|_| ApiError::new(401, "unauthorized"))?;
-    if subject.is_empty() || subject.len() > 255 {
-        return Err(ApiError::new(401, "unauthorized"));
-    }
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-        .map_err(|_| ApiError::new(503, "auth_unavailable"))?;
-    mac.update(format!("tsunoru-organizer:v2\n{subject}\n{expiry}").as_bytes());
-    let expected = mac.finalize().into_bytes();
-    let supplied = signature
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = (pair[0] as char).to_digit(16).ok_or(())?;
-            let low = (pair[1] as char).to_digit(16).ok_or(())?;
-            Ok(((high << 4) | low) as u8)
-        })
-        .collect::<Result<Vec<_>, ()>>()
-        .map_err(|_| ApiError::new(401, "unauthorized"))?;
-    if supplied.len() != expected.len() || !bool::from(expected.as_slice().ct_eq(&supplied)) {
-        return Err(ApiError::new(401, "unauthorized"));
-    }
-    Ok(())
-}
-
 pub(crate) async fn route(request: &mut Request, env: &Env) -> ApiResult<Response> {
-    let (client_id, secret, origin) = config(env)?;
+    let config = Config::read(env)?;
     match request.method() {
         Method::Post => {
-            if request.headers().get("origin")?.as_deref() != Some(&origin) {
-                return Err(ApiError::new(403, "origin_forbidden"));
-            }
+            enforce_rate_limit(request, env, "login").await?;
             let login: Login = body(request).await?;
-            if login.nonce.is_empty() || login.nonce.len() > 128 {
+            if !capability_valid(&login.nonce) {
                 return Err(ApiError::new(401, "invalid_identity"));
             }
-            let subject = verify_id_token(&login.id_token, &client_id, &login.nonce).await?;
-            let mut response = json_response(
-                200,
-                &Session {
-                    authenticated: true,
-                },
-            )?;
-            response
-                .headers_mut()
-                .set("Set-Cookie", &cookie(&secret, &subject)?)?;
+            let subject = verify_id_token(&login.id_token, &config.client, &login.nonce).await?;
+            let owner = owner_hash(&subject);
+            if !config.owners.contains(&owner) {
+                return Err(ApiError::new(403, "not_invited"));
+            }
+            let key = config.digest("issue", &login.id_token)?;
+            let session = config.digest("session", &key)?;
+            let nonce = hash(&format!("{owner}\n{}", login.nonce));
+            let expiry = now() + LIFETIME_SECONDS;
+            // Keep revoked rows until the signed identity has also expired.
+            let result = env.d1("DB")?.prepare("INSERT INTO organizer_sessions(session_hash,owner_hash,nonce_hash,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(nonce_hash) DO NOTHING")
+                .bind(&[session.into(), owner.into(), nonce.into(), expiry.to_string().into()])?
+                .run().await?;
+            if result.meta()?.and_then(|m| m.changes) != Some(1) {
+                return Err(UNAUTHORIZED);
+            }
+            let mut response = json_response(200, &serde_json::json!({"authenticated": true}))?;
+            response.headers_mut().set("Set-Cookie", &format!(
+                "{COOKIE}=v2.{key}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={LIFETIME_SECONDS}"
+            ))?;
             Ok(response)
         }
         Method::Get => {
-            authorize(request, env)?;
-            json_response(200, &serde_json::json!({"authenticated": true}))
+            let owner = config.authorize(request, env).await?;
+            json_response(
+                200,
+                &serde_json::json!({"authenticated": true, "storage_scope": owner.storage_scope()}),
+            )
         }
         Method::Delete => {
-            if request.headers().get("origin")?.as_deref() != Some(&origin) {
-                return Err(ApiError::new(403, "origin_forbidden"));
+            if let Some(session) = config.session_hash(request)? {
+                env.d1("DB")?
+                    .prepare("UPDATE organizer_sessions SET revoked=1 WHERE session_hash=?1")
+                    .bind(&[session.into()])?
+                    .run()
+                    .await?;
             }
             let mut response = json_response(200, &serde_json::json!({"authenticated": false}))?;
             response.headers_mut().set(
@@ -319,6 +403,31 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn restore_wait_covers_the_longest_accepted_id_token_even_without_nonce_history() {
+        // The runbook requires 12 hours from the last possible successful login.
+        // Pin that operational limit independently of the implementation.
+        let stopped_at = 1_800_000_000;
+        let reopen_at = stopped_at + 43_200;
+        let check = |exp, at| {
+            verify_claims_at(
+                Claims {
+                    exp,
+                    ..base_claim()
+                },
+                "client",
+                "nonce",
+                at,
+            )
+            .is_ok()
+        };
+        assert!(check(reopen_at, stopped_at));
+        assert!(!check(reopen_at + 1, stopped_at));
+        assert!(check(reopen_at, reopen_at - 1));
+        assert!(!check(reopen_at, reopen_at));
+        assert!(!check(reopen_at, reopen_at + 1));
+    }
+
     fn base_claim() -> Claims {
         Claims {
             iss: "https://accounts.google.com".into(),

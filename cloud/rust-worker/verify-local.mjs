@@ -15,8 +15,8 @@ process.once("SIGINT", onInterrupt);
 process.once("SIGTERM", onTerminate);
 
 try {
-  await verifyStagingApi(pool);
   await verifyStagingSession(pool);
+  await verifyStagingApi(pool);
   await verifyStagingAssets(pool);
   console.log("PASS Rust Worker staging API contract");
 } catch (error) {
