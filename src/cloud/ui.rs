@@ -1,7 +1,7 @@
 //! The limited browser journey: enter, create, answer, and view organizer results.
 use super::{
-    Answer, CREATION_KEY, Candidate, CreateRequest, CreationRecord, Event, ResponseRecord, Store,
-    api, load_creation, load_organizer, load_response, response_matrix, save_creation,
+    Answer, Candidate, CreateRequest, CreationRecord, Event, ResponseRecord, Store, api,
+    creation_key, load_creation, load_organizer, load_response, response_matrix, save_creation,
     save_response,
 };
 use crate::{
@@ -24,25 +24,10 @@ const GOOGLE_SIGNIN_JS: Asset = asset!("/assets/google-signin.js");
 enum Access {
     Checking,
     Required,
-    Ready,
+    Ready(String),
     Failed,
-}
-
-fn is_public_event_path(path: &str) -> bool {
-    let mut parts = path.trim_start_matches('/').split('/');
-    matches!((parts.next(), parts.next(), parts.next()), (Some("events"), Some(id), None) if !id.is_empty())
-}
-
-#[cfg(test)]
-mod access_tests {
-    use super::is_public_event_path;
-
-    #[test]
-    fn shared_event_path_is_public_but_summary_and_create_are_not() {
-        assert!(is_public_event_path("/events/abc"));
-        assert!(!is_public_event_path("/events/abc/summary"));
-        assert!(!is_public_event_path("/"));
-    }
+    SigningOut,
+    LogoutFailed,
 }
 
 #[derive(Clone, PartialEq, Routable)]
@@ -59,119 +44,104 @@ enum CloudRoute {
 
 #[component]
 pub fn CloudApp() -> Element {
-    let mut access = use_context_provider(|| Signal::new(Access::Checking));
-    let mut legacy_auth = use_context_provider(|| Signal::new(false));
-    use_effect(move || {
-        spawn(async move {
-            let public_path = browser::path().is_some_and(|path| is_public_event_path(&path));
-            access.set(if public_path {
-                Access::Ready
-            } else {
-                match api::organizer_session_status().await {
-                    Ok(()) => Access::Ready,
-                    Err(error) if error.needs_access() => Access::Required,
-                    Err(error) if error.status == 503 => {
-                        legacy_auth.set(true);
-                        match api::session().await {
-                            Ok(()) => {
-                                legacy_auth.set(true);
-                                Access::Ready
-                            }
-                            Err(fallback) if fallback.needs_access() => Access::Required,
-                            Err(_) => Access::Failed,
-                        }
-                    }
-                    Err(_) => Access::Failed,
-                }
-            });
-        });
-    });
     rsx! {
         document::Meta { name: "robots", content: "noindex, nofollow" }
         document::Link { rel: "icon", href: crate::FAVICON }
         document::Link { rel: "stylesheet", href: crate::MAIN_CSS }
         document::Link { rel: "stylesheet", href: CLOUD_CSS }
-        main { class: "app-shell cloud-shell",
-            match access() {
-                Access::Checking => rsx! { p { role: "status", "接続を確認しています…" } },
-                Access::Required => rsx! { AccessEntry {} },
-                Access::Failed => rsx! {
-                    section { class: "message-card", h1 { "接続できませんでした" }
-                        p { "少し待ってから、もう一度開いてください。" }
-                        button { class: "secondary-button", onclick: move |_| access.set(Access::Required), "試用コードを入力する" }
-                    }
-                },
-                Access::Ready => rsx! { CloudHeader {} Router::<CloudRoute> {} },
-            }
-        }
+        main { class: "app-shell cloud-shell", Router::<CloudRoute> {} }
     }
 }
 
 #[component]
-fn AccessEntry() -> Element {
-    let mut access = use_context::<Signal<Access>>();
-    let mut legacy_auth = use_context::<Signal<bool>>();
-    let mut busy = use_signal(|| false);
-    let mut message = use_signal(String::new);
-    rsx! {
-        GoogleSignInButton {}
-        if !message.is_empty() { p { role: "alert", class: "form-error", "{message}" } }
-        p { class: "field-help", "回答者はログインせずに共有URLから回答できます。" }
-        if legacy_auth() { TrialCodeForm { busy: busy(), message: message(), on_submit: move |code: String| {
-            if busy() { return; }
-            busy.set(true); message.set(String::new());
-            spawn(async move {
-                match api::login(code).await {
-                    Ok(()) => { legacy_auth.set(true); access.set(Access::Ready) },
-                    Err(error) => message.set(if error.status == 401 { "試用コードを確認してください。".to_owned() } else { error.message().to_owned() }),
-                }
-                busy.set(false);
+fn Protected(id: Option<String>) -> Element {
+    let mut access = use_context_provider(|| Signal::new(Access::Checking));
+    use_effect(move || {
+        spawn(async move {
+            access.set(match api::organizer_session_status().await {
+                Ok(scope) => Access::Ready(scope),
+                Err(error) if error.needs_access() => Access::Required,
+                Err(_) => Access::Failed,
             });
-        } }
-        }
-    }
-}
-
-#[component]
-fn GoogleSignInButton() -> Element {
-    let nonce = match browser::random_key() {
-        Ok(value) => value,
-        Err(_) => String::new(),
+        });
+    });
+    let logout = move |_: MouseEvent| {
+        access.set(Access::SigningOut);
+        spawn(async move {
+            match api::organizer_logout().await {
+                Ok(()) => {
+                    let _ = LocalStore.write(
+                        "tsunoru.cloud.session-change",
+                        &browser::random_key().unwrap_or_default(),
+                    );
+                    access.set(Access::Required);
+                }
+                Err(_) => access.set(Access::LogoutFailed),
+            }
+        });
     };
     rsx! {
         document::Script { src: Some(GOOGLE_SIGNIN_JS.to_string()), defer: Some(true) }
-        div { id: "google-signin-button", class: "google-signin-button", role: "group", aria_label: "Googleでログイン", "data-nonce": nonce }
-    }
-}
-
-/// A focused entry form that never retains the trial code after submission.
-#[component]
-pub fn TrialCodeForm(busy: bool, message: String, on_submit: EventHandler<String>) -> Element {
-    let mut code = use_signal(String::new);
-    rsx! {
-        section { class: "cloud-access creation-form", aria_labelledby: "access-heading",
-            a { class: "wordmark", href: "/", "TSUNORU" }
-            h1 { id: "access-heading", tabindex: "-1", onmounted: move |_| browser::focus("access-heading"), "日程をつのる" }
-            p { "試用コードを入力して始めてください。イベントや回答の送信途中でも、保存した内容から再開できます。" }
-            form { onsubmit: move |event| { event.prevent_default(); if !busy { let value = code().trim().to_owned(); code.set(String::new()); on_submit.call(value); } },
-                div { class: "field-group", label { r#for: "trial-code", "試用コード" }
-                    input { id: "trial-code", r#type: "password", value: "{code}", required: true, autocomplete: "off", maxlength: 128,
-                        disabled: busy, oninput: move |event| code.set(event.value()), aria_describedby: "trial-code-help" }
-                    p { id: "trial-code-help", class: "field-help", "コードを受け取った人が利用できます。" }
-                }
-                if !message.is_empty() { p { role: "alert", class: "form-error", "{message}" } }
-                button { class: "primary-button", r#type: "submit", disabled: busy, if busy { "確認しています…" } else { "始める" } }
+        div { id: "organizer-page",
+            match access() {
+                Access::Checking => rsx! { p { role: "status", "ログインを確認しています…" } },
+                Access::Required => rsx! { AccessEntry {} },
+                Access::Failed => rsx! {
+                    section { class: "message-card", h1 { "主催者のログインを確認できませんでした" }
+                        p { "接続を確認してください。繰り返す場合は運営者に設定の確認を依頼してください。" }
+                        a { class: "text-link", href: "", "もう一度読み込む" }
+                    }
+                },
+                Access::SigningOut => rsx! { p { role:"status", "ログアウトしています…" } },
+                Access::LogoutFailed => rsx! {
+                    p { role:"alert", "ログアウトを確認できません。端末を離れる前にもう一度お試しください。" }
+                    button { class:"secondary-button", onclick: logout, "ログアウトを再試行" }
+                },
+                Access::Ready(scope) => rsx! {
+                    button { id:"session-retry", hidden:true, class:"secondary-button", "接続できません。ログインを再確認する" }
+                    div { id:"organizer-private", "data-scope":scope.clone(),
+                        CloudHeader { on_logout: logout }
+                        if let Some(id) = id {
+                            OrganizerPage { key:"{id}", id, scope:scope.clone() }
+                        } else {
+                            CreationPage { scope:scope.clone() }
+                        }
+                    }
+                },
             }
         }
     }
 }
 
 #[component]
-fn CloudHeader() -> Element {
-    let mut access = use_context::<Signal<Access>>();
-    let legacy_auth = use_context::<Signal<bool>>();
-    let mut busy = use_signal(|| false);
-    let mut message = use_signal(String::new);
+pub fn AccessEntry() -> Element {
+    let nonce = use_signal(|| browser::random_key().unwrap_or_default());
+    rsx! {
+        section { class: "cloud-access creation-form", aria_labelledby: "access-heading",
+            a { class: "wordmark", href: "/", "TSUNORU" }
+            h1 { id: "access-heading", tabindex: "-1", onmounted: move |_| browser::focus("access-heading"), "主催者ログイン" }
+            p { "イベントを作成・管理できるのは招待された方だけです。作成したブラウザーで同じGoogleアカウントに再ログインしてください。" }
+            div { id: "google-signin-button", class: "google-signin-button", role: "group", aria_label: "Googleでログイン", "data-nonce": nonce() }
+            p { id: "signin-status", role: "status", "Googleログインを準備しています…" }
+            a { class:"text-link", href:"", "ログインをやり直す" }
+            p { "回答は登録不要です。主催者から届いたリンクを開いてください。" }
+            SharingNotice {}
+        }
+    }
+}
+
+#[component]
+fn SharingNotice() -> Element {
+    rsx! {
+        p { class:"field-help sharing-notice",
+            strong { "架空の予定と仮名でお試しください。" }
+            "リンクを知る人は誰でも、イベント名・候補日時・主催者メモを読み、ログインせずに回答できます。名前と都合の一覧を見られるのは、このイベントの主催者だけです。"
+        }
+    }
+}
+
+#[component]
+fn CloudHeader(on_logout: Option<EventHandler<MouseEvent>>) -> Element {
     let mut help_open = use_signal(|| false);
     use_effect(move || {
         if help_open() {
@@ -182,18 +152,10 @@ fn CloudHeader() -> Element {
         header { class: "cloud-header",
             a { class: "wordmark", href: "/", "TSUNORU" }
             button { id: "help-button", class: "help-button", r#type: "button", aria_label: "使い方を開く", onclick: move |_| help_open.set(true), "?" }
-            button { class: "text-link", r#type: "button", disabled: busy(), onclick: move |_| async move {
-                if busy() { return; }
-                busy.set(true);
-                match if legacy_auth() { api::logout().await } else { api::organizer_logout().await } {
-                    Ok(()) => access.set(Access::Required),
-                    Err(error) if error.needs_access() => access.set(Access::Required),
-                    Err(error) => message.set(error.message().to_owned()),
-                }
-                busy.set(false);
-            }, "利用を終了" }
+            if let Some(logout) = on_logout {
+                button { class: "text-link", r#type: "button", onclick: move |event| logout.call(event), "ログアウト" }
+            }
         }
-        if !message().is_empty() { p { role: "alert", class: "form-error", "{message}" } }
         if help_open() {
             div { class: "help-backdrop", role: "presentation", onclick: move |_| { help_open.set(false); browser::focus("help-button"); },
                 section { class: "help-dialog", role: "dialog", aria_modal: "true", aria_labelledby: "help-heading", onkeydown: move |event| { if event.key().to_string() == "Escape" { help_open.set(false); browser::focus("help-button"); } }, onclick: move |event| event.stop_propagation(),
@@ -204,7 +166,7 @@ fn CloudHeader() -> Element {
                         li { strong { "作成" } "：候補日時を入力してイベントを作ります。" }
                         li { strong { "共有" } "：表示されたURLを参加者へ送ります。" }
                         li { strong { "回答" } "：参加者はログインせず、○・△・×を選んで送信します。" }
-                        li { strong { "集計" } "：主催者は「みんなの回答」で候補を比較し、おすすめ表示を参考に決定します。" }
+                        li { strong { "集計" } "：主催者は「みんなの回答」で候補を比較できます。" }
                     }
                     p { class: "field-help", "Escキーまたは閉じるボタンでこの説明を閉じられます。" }
                     div { id: "help-focus-end", class: "help-focus-guard", tabindex: "0", aria_label: "使い方の末尾", onfocus: move |_| browser::focus("help-close") }
@@ -224,6 +186,12 @@ fn handle_error(error: api::ApiError, mut access: Signal<Access>, mut message: S
 
 #[component]
 fn Create() -> Element {
+    rsx! { Protected {} }
+}
+
+#[component]
+fn CreationPage(scope: String) -> Element {
+    let scope = use_signal(|| scope);
     let access = use_context::<Signal<Access>>();
     let mut record = use_signal(|| None::<CreationRecord>);
     let mut initial = use_signal(|| None::<NewEventInput>);
@@ -232,7 +200,7 @@ fn Create() -> Element {
     let mut message = use_signal(String::new);
     let mut busy = use_signal(|| false);
     use_effect(move || {
-        match load_creation(&LocalStore) {
+        match load_creation(&LocalStore, &scope()) {
             Ok(saved) => record.set(saved),
             Err(error) => {
                 message.set(error);
@@ -246,7 +214,7 @@ fn Create() -> Element {
             return;
         }
         // A reloaded pending operation must still be writable before re-sending.
-        if let Err(error) = save_creation(&LocalStore, &next) {
+        if let Err(error) = save_creation(&LocalStore, &scope(), &next) {
             message.set(error);
             return;
         }
@@ -254,19 +222,19 @@ fn Create() -> Element {
         busy.set(true);
         message.set(String::new());
         spawn(async move {
-            match api::create(&next.request).await {
+            match api::create(&next.request, &scope()).await {
                 Ok(()) => {
                     let mut accepted = next;
                     accepted.accepted = true;
                     // A failed acknowledgement write leaves the durable request
                     // retryable; the server has already confirmed this creation.
-                    let _ = save_creation(&LocalStore, &accepted);
+                    let _ = save_creation(&LocalStore, &scope(), &accepted);
                     record.set(Some(accepted));
                 }
                 Err(error) if error.status == 400 && error.code == "invalid_request" => {
                     // This API error guarantees validation stopped before any
                     // database write. Only this response permits editing anew.
-                    match LocalStore.remove(CREATION_KEY) {
+                    match LocalStore.remove(&creation_key(&scope())) {
                         Ok(()) => {
                             initial.set(Some(next.request.input()));
                             record.set(None);
@@ -289,7 +257,7 @@ fn Create() -> Element {
             return rsx! {
                 CreatedView { event }
                 button { class: "secondary-button cloud-new-event", onclick: move |_| {
-                    match LocalStore.remove(CREATION_KEY) {
+                    match LocalStore.remove(&creation_key(&scope())) {
                         Ok(()) => { record.set(None); initial.set(None); message.set(String::new()); },
                         Err(error) => message.set(error),
                     }
@@ -302,11 +270,6 @@ fn Create() -> Element {
             section { class: "creation-form cloud-card",
                 h1 { "送信途中のイベント" }
                 EventDetails { event }
-                ul { class:"cloud-saved-answer",
-                    for candidate in &saved.request.candidates {
-                        li { "{format_local_start(&candidate.local_date,&candidate.local_time)}" }
-                    }
-                }
                 p { "保存した内容で送信を確かめます。同じ内容を再送しても、イベントは増えません。" }
                 StatusMessage { message: message() }
                 button { class: "primary-button", disabled: busy(), onclick: move |_| submit(saved.clone()),
@@ -392,12 +355,13 @@ pub fn CreateForm(
                 }
             }
         },
+            SharingNotice {}
             div { class: "field-group", label { r#for: "event-name", "イベント名" }
                 input { id:"event-name", r#type:"text", value:"{name}", required:true, maxlength:100, disabled:busy,
                     aria_invalid: current_errors.name.is_some(), aria_describedby:"event-name-error", oninput:move |event| name.set(event.value()) }
                 if let Some(error) = &current_errors.name { p { id:"event-name-error", class:"field-error", role:"alert", "{error}" } }
             }
-            div { class: "field-group", label { r#for:"organizer-note", "主催者のひとこと（任意）" }
+            div { class: "field-group", label { r#for:"organizer-note", "主催者メモ（任意・リンク先に表示）" }
                 textarea { id:"organizer-note", value:"{note}", maxlength:500, rows:3, disabled:busy, aria_describedby:"organizer-note-error", oninput:move |event| note.set(event.value()) }
                 if let Some(error) = &current_errors.organizer_note { p { id:"organizer-note-error", class:"field-error", role:"alert", "{error}" } }
             }
@@ -421,13 +385,14 @@ pub fn CreatedView(event: Event) -> Element {
         section { class:"success-card cloud-card", aria_labelledby:"created-heading",
             h1 { id:"created-heading", tabindex:"-1", onmounted:move |_| browser::focus("created-heading"), "イベントを作りました" }
             h2 { "{event.name}" }
+            SharingNotice {}
             p { "回答用のURLを、都合を聞きたい人へ渡してください。" }
             ShareLink { path:path.clone() }
             nav { class:"success-actions", aria_label:"作成したイベントを開く",
                 a { class:"primary-button link-button", href:"{path}", "回答用ページを開く" }
                 a { class:"secondary-button link-button", href:"{summary}", "みんなの回答を確認" }
             }
-            p { class:"field-help", "主催者の権限はこのブラウザーに保存しました。回答の確認はこのブラウザーから開いてください。" }
+            p { class:"field-help", "回答の確認には、このブラウザーと作成時のGoogleアカウントが必要です。ログアウトしてもこの端末に作成内容と鍵が残ります。" }
         }
     }
 }
@@ -453,27 +418,18 @@ fn ShareLink(path: String) -> Element {
 
 #[component]
 fn Shared(id: String) -> Element {
-    rsx! { ResponsePage { key:"{id}", id } }
+    rsx! { div { key:"{id}", CloudHeader {} ResponsePage { id } } }
 }
 
 #[component]
 fn ResponsePage(id: String) -> Element {
-    let mut access = use_context::<Signal<Access>>();
     let query = id.clone();
     let mut loaded = use_resource(move || {
         let id = query.clone();
         async move { api::event(&id).await }
     });
-    use_effect(move || {
-        if loaded().is_some_and(|value| value.is_err_and(|error| error.needs_access())) {
-            access.set(Access::Required);
-        }
-    });
     match loaded() {
         Some(Ok(event)) => rsx! { ResponseEditor { key:"{event.id}", event } },
-        Some(Err(error)) if error.needs_access() => {
-            rsx! { p { role:"status", "試用コードを確認しています…" } }
-        }
         Some(Err(error)) => {
             rsx! { LoadFailure { message:error.message().to_owned(), on_retry:move |_| loaded.restart() } }
         }
@@ -483,7 +439,6 @@ fn ResponsePage(id: String) -> Element {
 
 #[component]
 fn ResponseEditor(event: Event) -> Element {
-    let access = use_context::<Signal<Access>>();
     let mut saved = use_signal(|| None::<ResponseRecord>);
     let mut loaded = use_signal(|| false);
     let mut storage_failed = use_signal(|| false);
@@ -521,7 +476,13 @@ fn ResponseEditor(event: Event) -> Element {
                     saved.set(Some(record));
                     editing.set(false);
                 }
-                Err(error) => handle_error(error, access, message),
+                Err(error) if error.revoked() => {
+                    let mut record = record;
+                    record.revoked = true;
+                    let _ = save_response(&LocalStore, &record);
+                    saved.set(Some(record));
+                }
+                Err(error) => message.set(error.message().to_owned()),
             }
             busy.set(false);
         });
@@ -529,15 +490,19 @@ fn ResponseEditor(event: Event) -> Element {
     let current = saved();
     rsx! {
         article { class:"public-event cloud-card",
-            EventDetails { event:event.clone() }
+            EventDetails { event:event.clone(), show_candidates:storage_failed() || current.as_ref().is_some_and(|r| r.accepted && !editing()) }
             if !loaded() { p { role:"status", "保存した回答を確認しています…" } }
             else if let Some(record)=current {
-                if record.accepted && !editing() {
+                if record.revoked {
+                    p { role:"alert", class:"form-error", "{super::EDIT_REVOKED}" }
+                    p { "変更案（未送信）" }
+                    SavedAnswer { event:event.clone(), answer:record.answer.clone() }
+                } else if record.accepted && !editing() {
                     AnswerAccepted {}
                     button { class:"secondary-button", disabled:busy(), onclick:move |_| editing.set(true), "回答を編集する" }
                 } else if record.accepted && editing() {
                     AnswerForm { event:event.clone(), initial:Some(record.answer.clone()), busy:busy(), on_submit:move |answer: Answer| {
-                        submit(ResponseRecord { event_id:event.id.clone(), capability:record.capability.clone(), answer, accepted:false });
+                        submit(ResponseRecord { event_id:event.id.clone(), capability:record.capability.clone(), answer, revoked:false, accepted:false });
                     } }
                 }
                 else {
@@ -547,10 +512,13 @@ fn ResponseEditor(event: Event) -> Element {
                         if busy() { "送信しています…" } else { "保存した回答を再送する" }
                     }
                 }
-            } else if !storage_failed() {
+            } else if storage_failed() {
+                SharingNotice {}
+                p { "回答と編集用の鍵を安全に保存できないため、送信できません。このブラウザーの保存設定を確認してください。" }
+            } else {
                 AnswerForm { event:event.clone(), initial:None, busy:busy(), on_submit:move |answer: Answer| {
                     match browser::random_key() {
-                        Ok(capability) => submit(ResponseRecord { event_id:event.id.clone(),capability,answer,accepted:false }),
+                        Ok(capability) => submit(ResponseRecord { event_id:event.id.clone(),capability,answer,revoked:false,accepted:false }),
                         Err(error) => message.set(error),
                     }
                 } }
@@ -561,11 +529,18 @@ fn ResponseEditor(event: Event) -> Element {
 }
 
 #[component]
-pub fn EventDetails(event: Event) -> Element {
+pub fn EventDetails(event: Event, #[props(default = true)] show_candidates: bool) -> Element {
     rsx! {
         h1 { "{event.name}" }
         if let Some(note)=event.organizer_note { blockquote { class:"organizer-note", "{note}" } }
         p { class:"field-help", "{event.time_zone} の時刻で表示しています。" }
+        if show_candidates {
+            ul { class:"cloud-saved-answer",
+                for candidate in &event.candidates {
+                    li { "{format_local_start(&candidate.local_date,&candidate.local_time)}" }
+                }
+            }
+        }
     }
 }
 
@@ -611,6 +586,8 @@ pub fn AnswerForm(
                 },
             }
         },
+            SharingNotice {}
+            p { class:"field-help", "このブラウザーに回答と編集用の鍵を保存します。共有端末は避けてください。" }
             div { class:"field-group", label { r#for:"respondent-name", "あなたの名前" }
                 input { id:"respondent-name", value:"{name}", r#type:"text", maxlength:100, required:true, disabled:busy,
                     oninput:move |event| name.set(event.value()) }
@@ -683,19 +660,21 @@ pub fn AnswerAccepted() -> Element {
 
 #[component]
 fn Organizer(id: String) -> Element {
-    rsx! { OrganizerPage { key:"{id}", id } }
+    rsx! { Protected { id } }
 }
 
 #[component]
-fn OrganizerPage(id: String) -> Element {
+fn OrganizerPage(id: String, scope: String) -> Element {
     let mut access = use_context::<Signal<Access>>();
     let mut authority = use_signal(|| None::<String>);
     let mut message = use_signal(String::new);
     let authority_id = id.clone();
-    use_effect(move || match load_organizer(&LocalStore, &authority_id) {
-        Ok(value) => authority.set(value),
-        Err(error) => message.set(error),
-    });
+    use_effect(
+        move || match load_organizer(&LocalStore, &scope, &authority_id) {
+            Ok(value) => authority.set(value),
+            Err(error) => message.set(error),
+        },
+    );
     let query = id.clone();
     let mut result = use_resource(move || {
         let id = query.clone();
@@ -722,7 +701,7 @@ fn OrganizerPage(id: String) -> Element {
     if authority().is_none() {
         return rsx! {
             section { class:"message-card cloud-card", h1 { "主催者の回答確認" }
-                p { "イベントを作ったブラウザーから開いてください。このブラウザーには主催者の権限がありません。" }
+                p { "作成したブラウザーとGoogleアカウントが必要です。別のアカウントなら、ログアウトして再ログインしてください。" }
                 StatusMessage { message:message() }
                 a { class:"text-link", href:format!("/events/{id}"), "回答用ページを開く" }
             }
@@ -736,6 +715,7 @@ fn OrganizerPage(id: String) -> Element {
                     h2 { "{event.name}" }
                     p { "{matrix.responses.len()}人が回答しました。" }
                     OrganizerResponseMatrixView { matrix, show_suggestions: true }
+                    SharingNotice {}
                     ShareLink { path:format!("/events/{}",event.id) }
                 },
                 Some(Err(error)) => rsx! { StatusMessage { message:error.message().to_owned() } },

@@ -7,7 +7,7 @@ export async function verifyStagingAssets(pool) {
     database: false,
     assetsDirectory: fileURLToPath(new URL("./assets", import.meta.url)),
   });
-  for (const path of ["/", "/events/shared-example", "/organizer/shared-example"]) {
+  for (const path of ["/", "/events/shared-example", "/events/shared-example/summary"]) {
     const response = await fixture.fetch(path, { headers: { "Sec-Fetch-Mode": "navigate" } });
     const html = await response.text();
     assert.equal(response.status, 200, `direct navigation ${path}: ${html}`);
@@ -21,7 +21,7 @@ export async function verifyStagingAssets(pool) {
     assert(!csp.includes("'unsafe-eval'"), "general JavaScript evaluation must not be enabled");
   }
   // Navigation mode must never let SPA fallback hide authentication failures.
-  await request(fixture, "/api/events/private", {
+  await request(fixture, "/api/events/private/responses", {
     bearer: null, headers: { "Sec-Fetch-Mode": "navigate" }, status: 401,
   });
   await request(fixture, "/api/not-found", {

@@ -1,7 +1,7 @@
-//! Same-origin REST calls. The trial code only exists during its login request.
+//! Same-origin REST calls.
 use super::{CreateRequest, Event, ResponseRecord, ResponseView};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiError {
@@ -23,12 +23,19 @@ impl ApiError {
         }
     }
     pub fn needs_access(&self) -> bool {
-        self.status == 401
+        self.status == 401 || self.code == "account_changed"
+    }
+    pub fn revoked(&self) -> bool {
+        self.status == 403 && self.code == "response_revoked"
     }
     pub fn message(&self) -> &'static str {
+        if self.revoked() {
+            return super::EDIT_REVOKED;
+        }
         match self.status {
-            401 => "利用時間が終了しました。試用コードを入力すると、保存した内容で再開できます。",
+            401 => "招待されたGoogleアカウントでもう一度ログインしてください。",
             403 => "この操作の権限を確認できませんでした。",
+            503 => "現在、主催者のログインを利用できません。運営者に設定の確認を依頼してください。",
             404 => "イベントが見つかりません。共有URLを確認してください。",
             409 => {
                 "この送信内容と、すでに保存された内容が一致しません。別の回答を作らず、主催者へ確認してください。"
@@ -43,42 +50,13 @@ impl ApiError {
     }
 }
 
-pub async fn session() -> Result<(), ApiError> {
-    request("GET", "/api/staging/session", None, None)
-        .await
-        .map(|_| ())
-}
-
-pub async fn organizer_session_status() -> Result<(), ApiError> {
-    request("GET", "/api/organizer/session", None, None)
-        .await
-        .map(|_| ())
-}
-
-pub async fn organizer_session(id_token: String, nonce: String) -> Result<(), ApiError> {
-    request(
-        "POST",
-        "/api/organizer/session",
-        Some(json!({"id_token": id_token, "nonce": nonce})),
-        None,
-    )
-    .await
-    .map(|_| ())
-}
-pub async fn login(code: String) -> Result<(), ApiError> {
-    request(
-        "POST",
-        "/api/staging/session",
-        Some(json!({"access_code":code})),
-        None,
-    )
-    .await
-    .map(|_| ())
-}
-pub async fn logout() -> Result<(), ApiError> {
-    request("DELETE", "/api/staging/session", None, None)
-        .await
-        .map(|_| ())
+pub async fn organizer_session_status() -> Result<String, ApiError> {
+    let status = request("GET", "/api/organizer/session", None, None).await?;
+    status["storage_scope"]
+        .as_str()
+        .filter(|s| super::valid_key(s))
+        .map(ToOwned::to_owned)
+        .ok_or_else(ApiError::invalid)
 }
 
 pub async fn organizer_logout() -> Result<(), ApiError> {
@@ -86,12 +64,12 @@ pub async fn organizer_logout() -> Result<(), ApiError> {
         .await
         .map(|_| ())
 }
-pub async fn create(input: &CreateRequest) -> Result<(), ApiError> {
+pub async fn create(input: &CreateRequest, scope: &str) -> Result<(), ApiError> {
     let reply = request(
         "POST",
         "/api/events",
         Some(serde_json::to_value(input).map_err(|_| ApiError::invalid())?),
-        None,
+        Some(("x-creation-scope", scope)),
     )
     .await?;
     if reply["id"].as_str() != Some(&input.id) {

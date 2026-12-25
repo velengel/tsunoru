@@ -1,8 +1,18 @@
+import { readFile } from "node:fs/promises";
+import { login } from "./staging-session.mjs";
+import { bob, identity } from "./identity.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
-  APP_ORIGIN, ORGANIZER_TOKEN, assertPublicPayload, capability, request, rowCounts,
+  APP_ORIGIN, ORGANIZER_TOKEN, assertPublicPayload, capability, request as dispatch, rowCounts,
 } from "./fixtures.mjs";
+
+// Exercise the original validation, transaction and race cases via a real login.
+function request(fixture, path, options = {}) {
+  return dispatch(fixture, path, {
+    origin: APP_ORIGIN, ...options, headers: { ...fixture.organizer, ...options.headers },
+  });
+}
 
 const event = (id) => ({
   id,
@@ -51,7 +61,7 @@ async function submit(fixture, id, token, payload, status) {
 export async function verifyStagingApi(pool) {
   // First prove that unauthenticated API calls are rejected before DB access.
   const closed = await pool.create({ database: false });
-  await request(closed, "/api/events/missing", { bearer: null, status: 401 });
+  await request(closed, "/api/events/missing/responses", { status: 401 });
   await request(closed, "/health", { bearer: null, status: 200 });
   await request(closed, "/api/events", {
     method: "POST", rawBody: "not JSON", bearer: capability(999), status: 401,
@@ -63,6 +73,7 @@ export async function verifyStagingApi(pool) {
   console.log("PASS authentication and Origin reject before database access");
 
   const limited = await pool.create();
+  limited.organizer = await login(limited);
   const limitedSource = { "cf-connecting-ip": "198.51.100.24" };
   for (let index = 0; index < 60; index += 1) {
     const result = await request(limited, "/api/events", {
@@ -89,10 +100,6 @@ export async function verifyStagingApi(pool) {
   console.log("PASS hashed source rate limits reject excess requests, expose Retry-After and reset by window");
 
   const invalidConfigurations = [
-    { omit: ["STAGING_API_TOKEN"] },
-    { bindings: { STAGING_API_TOKEN: "" } },
-    { bindings: { STAGING_API_TOKEN: "short" } },
-    { bindings: { STAGING_API_TOKEN: "z".repeat(64) } },
     { omit: ["APP_ORIGIN"] },
     { bindings: { APP_ORIGIN: "null" } },
     { bindings: { APP_ORIGIN: `${APP_ORIGIN}/unexpected-path` } },
@@ -107,6 +114,7 @@ export async function verifyStagingApi(pool) {
   console.log("PASS absent or malformed staging configuration fails closed");
 
   const retention = await pool.create();
+  retention.organizer = await login(retention);
   const retentionDb = retention.db;
   await createEvent(retention, "retention-old");
   await submit(retention, "retention-old", capability(59), answer("期限切れ"), 201);
@@ -119,11 +127,15 @@ export async function verifyStagingApi(pool) {
   await retention.schedule();
   await retention.close();
   console.log("PASS scheduled retention removes expired event graphs, preserves fresh events and is idempotent");
+  await checkSessionRace(pool);
+  await checkMigration(pool);
+  await checkVisibility(pool);
   const fixture = await pool.create();
+  fixture.organizer = await login(fixture);
   const { db } = fixture;
   await createEvent(fixture, "event-one", { origin: APP_ORIGIN, contentType: "application/json; charset=utf-8" });
   await createEvent(fixture, "event-two");
-  const publicEvent = await request(fixture, "/api/events/event-one", { status: 200 });
+  const publicEvent = await dispatch(fixture, "/api/events/event-one", { status: 200 });
   assert.equal(publicEvent.json.id, "event-one");
   assert.equal(publicEvent.json.name, event("event-one").name);
   assert.equal(publicEvent.json.organizer_note, event("event-one").organizer_note);
@@ -236,7 +248,9 @@ export async function verifyStagingApi(pool) {
   await request(fixture, `/api/events/revoke-event/responses/${revokeResponseId}/capability`, {
     method: "DELETE", headers: organizerHeaders(), status: 200,
   });
-  await submit(fixture, "revoke-event", capability(60), answer("失効対象"), 403);
+  const denied = await submit(fixture, "revoke-event", capability(60), answer("訂正できない"), 403);
+  assert.equal(denied.json.error.code, "response_revoked");
+  assert.equal((await db.prepare("SELECT respondent_name FROM responses WHERE id=?").bind(revokeResponseId).first()).respondent_name, "失効対象");
   await submit(fixture, "revoke-event", capability(61), answer("新しい回答"), 201);
   await request(fixture, `/api/events/revoke-event/responses/${revokeResponseId}/capability`, {
     method: "DELETE", headers: organizerHeaders(), status: 200,
@@ -378,4 +392,100 @@ export async function verifyStagingApi(pool) {
   assert.deepEqual(failure.json, { error: { code: "internal_error" } });
   await unconfiguredDatabase.close();
   await fixture.close();
+}
+
+async function checkVisibility(pool) {
+  const fixture = await pool.create();
+  fixture.organizer = await login(fixture);
+  const { db } = fixture;
+  await createEvent(fixture, "event-one");
+  const publicEvent = await dispatch(fixture, "/api/events/event-one", { status: 200 });
+  const guest = await login(fixture, identity(bob));
+  const item = "/api/events/event-one";
+  const listPath = item + "/responses";
+  const creation = { method: "POST", origin: APP_ORIGIN, payload: event("event-one") };
+  await dispatch(fixture, "/api/events", { ...creation, headers: guest, status: 409 });
+  await dispatch(fixture, "/api/events", { ...creation, headers: { ...fixture.organizer, cookie: guest.cookie }, status: 403 });
+  await dispatch(fixture, listPath, { headers: organizerHeaders(), status: 401 });
+  const anonymous = { method: "POST", headers: responseHeaders(capability(71)), payload: answer("架空の名前") };
+  const sent = await dispatch(fixture, listPath, { ...anonymous, origin: APP_ORIGIN, status: 201 });
+  const revokePath = listPath + "/" + sent.json.response_id + "/capability";
+  for (const path of [listPath, item, revokePath]) {
+    const method = path === listPath ? "GET" : "DELETE";
+    await dispatch(fixture, path, { method, origin: APP_ORIGIN, headers: { ...guest, ...organizerHeaders() }, status: 403 });
+    if (method === "DELETE") for (const origin of [undefined, "null", "https://foreign.example"]) {
+      await request(fixture, path, { method, origin, headers: organizerHeaders(), status: 403 });
+    }
+  }
+  for (const origin of [undefined, "null", "https://foreign.example"]) {
+    await request(fixture, "/api/events", { ...creation, origin, status: 403 });
+    await dispatch(fixture, listPath, { ...anonymous, origin, status: 403 });
+  }
+  await dispatch(fixture, listPath, { ...anonymous, payload: answer("訂正"), origin: APP_ORIGIN, status: 200 });
+  const confirmed = await request(fixture, listPath, { headers: organizerHeaders(), status: 200 });
+  assert.equal(confirmed.json.responses[0].respondent_name, "訂正");
+  assert.deepEqual((await dispatch(fixture, item, { status: 200 })).json, publicEvent.json);
+  // Simulate a pre-pilot graph with the same candidate set and a working edit key.
+  await db.prepare("UPDATE events SET owner_hash=NULL WHERE id='event-one'").run();
+  await dispatch(fixture, item, { status: 404 });
+  await dispatch(fixture, listPath, { ...anonymous, origin: APP_ORIGIN, status: 404 });
+  await dispatch(fixture, listPath, { ...anonymous, headers: responseHeaders(capability(72)), origin: APP_ORIGIN, status: 404 });
+  await request(fixture, listPath, { headers: organizerHeaders(), status: 403 });
+  await request(fixture, "/api/events", { ...creation, status: 409 });
+  assert.equal((await db.prepare("SELECT respondent_name FROM responses").all()).results.length, 1);
+  assert.equal((await db.prepare("SELECT respondent_name FROM responses").first()).respondent_name, "訂正");
+  await fixture.close();
+  console.log("PASS exact owner plus key, anonymous edits, protected operations and legacy isolation");
+}
+
+async function checkMigration(pool) {
+  const fixture = await pool.create({ initialize: false });
+  const { db } = fixture;
+  const schema = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
+  const legacy = schema.split("CREATE TABLE organizer_sessions")[0].replace(/^    owner_hash TEXT.*$/m, "");
+  const migration = await readFile(new URL("../migrate-invited.sql", import.meta.url), "utf8");
+  const apply = async sql => {
+    for (const query of sql.split(";").map(s => s.trim()).filter(Boolean)) await db.prepare(query).run();
+  };
+  await apply(legacy);
+  await db.prepare("INSERT INTO events(id,name,time_zone,organizer_capability_hash,creation_payload_hash) VALUES('old','private','UTC',?,?)")
+    .bind(capability(82), capability(83)).run();
+  await apply(migration);
+  assert.deepEqual(await db.prepare("SELECT name,owner_hash FROM events WHERE id='old'").first(),
+    { name: "private", owner_hash: null });
+  await dispatch(fixture, "/api/events/old", { status: 404 });
+  fixture.organizer = await login(fixture);
+  await createEvent(fixture, "new");
+  await dispatch(fixture, "/api/events/new", { status: 200 });
+  await fixture.close();
+  console.log("PASS additive staging migration preserves old rows without publishing them");
+}
+
+async function checkSessionRace(pool) {
+  const fixture = await pool.create();
+  const { db } = fixture;
+  fixture.organizer = await login(fixture);
+  await createEvent(fixture, "race");
+  const sent = await submit(fixture, "race", capability(91), answer("非公開"), 201);
+  const item = "/api/events/race";
+  const before = await rowCounts(db);
+  // Simulate a logout committed between ingress authorization and the handler.
+  for (const action of ["INSERT", "UPDATE"]) {
+    await db.prepare(`CREATE TRIGGER stop_${action} AFTER ${action} ON rate_limits WHEN NEW.route!='login'
+      BEGIN UPDATE organizer_sessions SET revoked=1; END`).run();
+  }
+  for (const [path, method, payload] of [
+    ["/api/events", "POST", event("late")],
+    [item + "/responses", "GET"],
+    [item + "/responses/" + sent.json.response_id + "/capability", "DELETE"],
+    [item, "DELETE"],
+  ]) {
+    fixture.organizer = await login(fixture);
+    const reply = await request(fixture, path, { method, payload, headers: organizerHeaders(), status: 401 });
+    assert(!reply.text.includes("非公開"));
+    assert.deepEqual(await rowCounts(db), before);
+    assert.equal((await db.prepare("SELECT revoked_at FROM responses").first()).revoked_at, null);
+  }
+  await fixture.close();
+  console.log("PASS session revoked before D1 operation blocks creation, listing, key revocation and deletion");
 }

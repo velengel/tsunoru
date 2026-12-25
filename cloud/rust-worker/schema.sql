@@ -6,6 +6,7 @@ CREATE TABLE events (
     time_zone TEXT NOT NULL CHECK(length(time_zone) BETWEEN 1 AND 64),
     organizer_capability_hash TEXT NOT NULL CHECK(length(organizer_capability_hash) = 64),
     creation_payload_hash TEXT NOT NULL CHECK(length(creation_payload_hash) = 64),
+    owner_hash TEXT CHECK(owner_hash IS NULL OR length(owner_hash) = 64),
     created_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE candidates (
@@ -40,4 +41,11 @@ CREATE TABLE rate_limits (
     window_start INTEGER NOT NULL,
     request_count INTEGER NOT NULL CHECK(request_count >= 1),
     PRIMARY KEY(source_hash, route, window_start)
+);
+CREATE TABLE organizer_sessions (
+    session_hash TEXT PRIMARY KEY NOT NULL CHECK(length(session_hash) = 64),
+    owner_hash TEXT NOT NULL CHECK(length(owner_hash) = 64),
+    nonce_hash TEXT NOT NULL UNIQUE CHECK(length(nonce_hash) = 64),
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
 );

@@ -1,43 +1,52 @@
-# Limited staging app
+# Cloudflare 招待制の試用版
 
-The Dioxus CSR app and Rust Worker share one origin. A tester enters the shared trial code, creates an event, shares its URL, submits availability, and opens the organizer matrix in the browser that created the event. Native Fullstack remains the default root build; `cloud-web` selects this smaller journey.
+招待した主催者だけが Google で本人確認して架空の予定を作る。リンクの転送先でもイベント名、候補日時、主催者メモを閲覧し、登録せずに回答できる。実名や実際の予定は入力しない。回答一覧は同じアカウントと作成したブラウザーの両方が必要。開催日確定、一般公開、端末間の復旧は対象外。
 
-Use a **new** dedicated D1 database. `schema.sql` is a fresh baseline, not a migration for the native app or earlier experiments. Existing tables intentionally fail schema application. Accounts, comments, final decisions, browser-to-browser recovery, and existing-data migration are outside this pilot ([#12](https://github.com/velengel/tsunoru/issues/12)). Response editing is supported for an existing capability while the event remains undecided.
+## ローカル確認（実アカウント・外部環境は不要）
 
-## Build and verify
-
-Run from `cloud/rust-worker`, with the repository's Dioxus CLI and Rust toolchain installed:
+`cloud/rust-worker` で実行する。Deno と Dioxus のコマンド名が同じ環境では、先に `~/.cargo/bin/dx --version` が Dioxus 0.7.10 であることを確認する。
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install worker-build --version 0.8.5 --locked
 npm ci --ignore-scripts
 npm run check
+cargo test --locked
 cargo check --locked --target wasm32-unknown-unknown
 cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 cargo fmt --check
-npm run deploy:check
+PATH="$HOME/.cargo/bin:$PATH" npm run build:app
 ```
 
-`npm run check` tests the API, sessions, static routing and cleanup against disposable Miniflare instances, plus isolated build failure and signal fixtures. It uses neither remote resources nor the native SQLite database. `npm run deploy:check` builds the CSR app and Worker, verifies the external script loader, records asset SHA-256 hashes under `build/`, and bundles without deploying. The Worker and `build/public/` assets are assembled together in an ignored temporary directory and replace `build/` only after both builds succeed. Failure or SIGINT/SIGTERM removes that invocation's staging files and preserves the previous complete bundle. Compiler caches remain reusable; a filesystem recovery failure reports the retained backup path. App changes also require the root checks in `AGENTS.md`.
+`npm run check` は一時的な Miniflare と D1 で実 Worker を呼ぶ。合成した Google ID トークンに署名し、公開鍵取得だけをローカルで置き換える。実際の認証経路を変えるテスト用の設定はない。ブラウザー試験は別途、生成物 `build/index.js`、`build/index_bg.wasm` と `build/public/` を同じ検証用 origin に置く。`test/identity.mjs` の settings と outboundService を Miniflare に渡し、Google ボタンだけを検証用に置換する。ボタンが受け取る nonce と署名対象の nonce を一致させる。資産一覧は `build/asset-sha256.txt`。
 
-For browser development, create an ignored `.dev.vars.staging` with a **synthetic** 64-hex `STAGING_API_TOKEN`, initialize only the local database with `npx wrangler d1 execute tsunoru-staging --env staging --local --file schema.sql`, then run `npm run dev:app`. Open `http://localhost:8791` so the configured Origin matches; localhost allows the Secure cookie in supporting browsers. This local database belongs to this worktree. Never reset an existing database to rerun initialization.
+## 運用手順（別途承認された環境だけ）
 
-## Authentication and storage
+The canonical app origin `https://staging.tsunoru.velengel.com` is recorded in `staging-origin.json`. Keep `https://tsunoru-staging.kounakadora528.workers.dev` as a migration-only fallback. Use only the canonical origin for new links and Google sign-in.
 
-`POST /api/staging/session` exchanges `{access_code}` for a 12-hour HMAC-SHA256 signed `__Host-tsunoru_staging` cookie. It is HttpOnly, Secure, SameSite=Strict, host-only and bound to `APP_ORIGIN`. `GET` checks the session; `DELETE` clears this browser's cookie. Logout does not individually revoke a copied cookie. Rotating `STAGING_API_TOKEN` invalidates every session and the old trial code. The code is never embedded in assets or URLs and is not persisted in browser storage.
+1. 更新前に対象の Worker・DB・バックアップ・復元時点・既存の表と列を照合する。アクセスを停止してから、既存の旧 staging DB には `migrate-invited.sql` を一度だけ適用する。空の専用 DB に限り代わりに `schema.sql` を使う。両方を適用しない。旧行の件数不変、owner_hash がすべて NULL、セッション表が空であることを確認する。部分適用や別スキーマなら開放せず、原因を調べる。旧行の所有者を推定して埋めない。
+2. [Google の Web クライアント](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid) に正規 origin を登録し、同じ値を APP_ORIGIN に、公開クライアント ID を GOOGLE_CLIENT_ID に設定する。クライアントシークレットは使わない。旧 Worker のまま Google 設定を有効化すると旧行が読めるので、更新完了まで外部アクセスを遮断する。
+3. 招待する本人を別経路で確認し、信頼できる本人確認済みの管理記録から [Google の検証済み sub](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token) を取得する。メール、氏名、自己申告値を代用しない。照合できなければ招待を保留する。ID トークンや Cookie の送付は求めない。
+4. [Worker Secrets](https://developers.cloudflare.com/workers/configuration/secrets/) に INVITED_GOOGLE_SUBS（空でない文字列の JSON 配列、形式例 `["synthetic-alice","synthetic-bob"]`）と ORGANIZER_SESSION_SECRET（独立した乱数32バイトを16進64文字にした値）を登録する。値は Git・引数・ログ・画面・アセットに残さない。旧 STAGING_API_TOKEN は不要。設定不足時は主催者操作が503になる。コード入力や Bearer で代替できない。
+5. 同じビルドの Worker と CSR を組にして更新する。下記の確認が通るまで試用を再開しない。失敗時はアクセスを止め、互換性のある招待制の版に戻す。旧コード版へ戻して公開しない。
+6. 取消は該当 sub をリストから外す。全員を止める場合は主催者設定を無効にする。既存セッションも次の操作から拒否する。再招待前に対象セッションを失効し、漏えい時や対象不明時には署名用の秘密値を更新して全員を再ログインさせる。公開済みのリンクは招待取消では消えない。必要なら取消前に作成者が削除する。
+7. 復元時はアクセスを止めたまま、必要なスキーマ移行を確認し、復元された全セッションを失効（`UPDATE organizer_sessions SET revoked=1`）し、秘密値も更新する。復元時点以降の削除・回答鍵失効・招待取消を、別保管の運用記録から再適用する。対象・処理時刻・操作の種類だけを保護して記録し、鍵や回答本文は記録しない。削除は回答選択→回答→候補→イベントの順に同じ対象を一括処理する。対象が不明なら再開しない。削除済みリンクの404、失効済み編集の403、旧 Cookie の401、旧行の非公開を確認する。新規イベントの保持期間は30日で、日次処理は期限切れセッションも消す。
 
-Other `/api/*` routes require a valid cookie or explicit `Authorization: Bearer <STAGING_API_TOKEN>` for CLI checks. Login, logout and cookie mutations require an exact Origin. Any supplied wrong Origin is rejected, including for Bearer calls. Missing or malformed settings return 503; bad credentials return 401 before D1 access. API responses are `no-store`; SQL, capabilities and raw exception messages never appear in responses or logs. Static files and `/health` are public; Worker-first routing keeps API authentication ahead of SPA fallback.
+## 現行の確認手順
 
-Organizer and response capabilities are separate random 64-hex secrets. The browser retains each operation's exact payload and capability **before** submission, allowing a lost response to be retried after reloading. Storage failure blocks the write. Event-creation 400 errors happen before D1 access, so the UI can restore the input for correction; uncertain failures retain the pending request. Browser storage must remain available to manage the event. A shared URL contains only the event ID and never transfers organizer rights.
+旧 `npm run verify:staging-smoke` は通信前にエラー終了する。実環境での確認は配備・実アカウント利用が許可された場合だけ行う。架空のイベントを一つだけ作り、応答が不明なときは同じブラウザーの保存内容で再確認する。
 
-### Google organizer session
+- 主催者 A が作成。別の未ログインのブラウザーでリンクから閲覧、仮名で回答、編集する。作成ブラウザーの A だけが訂正後の一覧を読めることを確認する。
+- 別タブで退場し、一覧に戻っても以前の回答が見えないことを確かめる。招待者 B で開いても一覧は出ない。A で再ログインし、作成したブラウザーで一覧を再確認する。未招待者は作成できない。320px とキーボード操作を別々に確認する。
+- 試験後は A の同一セッションと固有鍵で下記 DELETE を使い、共有 URL の404を確認してログアウトする。失敗した場合は対象と処理状況を記録し、削除を確認するまで完了扱いにしない。
 
-The request includes a browser-generated `nonce`; the Worker compares it with the token claim before creating the session.
+## 認証と保存
 
-`POST /api/organizer/session` accepts `{id_token}` from Google Identity Services. The Worker verifies the RS256 signature against Google's JWKS and checks `iss`, `aud`, `sub`, and `exp` before issuing a host-only HttpOnly session cookie. Configure `GOOGLE_CLIENT_ID` as a non-secret var and a random 64-hex `ORGANIZER_SESSION_SECRET` as a Worker secret. Until those settings exist, event creation/deletion keeps the legacy staging session so local fixtures remain runnable; production rollout must configure both before treating Google sign-in as enabled. ID tokens are never logged or returned.
+`POST /api/organizer/session` はブラウザーのランダムな nonce と ID トークンを受け取り、Google 公開鍵による RS256 署名、発行者、宛先、有効期限、nonce、招待を確認する。12時間のホスト限定 HttpOnly / Secure / SameSite=Lax Cookie を発行する。GET は現在のログインと端末保存先を分ける storage_scope を返し、DELETE はサーバー側でも失効させる。書き込みには完全一致する Origin が必須。API 応答は no-store。保護された操作は [D1 batch](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch) 内でもセッションと所有者を確認する。
+
+ブラウザーは送信前に内容と固有鍵を保存する。ログアウトしても端末上の記録は消えない。アカウント別の保存先は画面上の取り違えを防ぐが、端末利用者によるストレージの直接閲覧を防ぐものではない。匿名回答は同じブラウザーで再編集するため、共有端末を使わない。
 
 ## Event API
+
+作成にはログインと GET session の storage_scope を指定した `x-creation-scope` が必要。一覧・削除・回答鍵失効には本人のセッションとイベント固有鍵が必要。閲覧と回答は匿名で、編集は有効な回答鍵でのみ行う。
 
 JSON bodies are limited to 64 KiB while streaming. IDs use 1–64 ASCII letters, digits, `_`, or `-`; names use 1–100 trimmed characters. Events accept 1–20 candidates and an optional 500-character organizer note. The Worker validates calendar dates, clock times, IANA zones and unique local datetimes. DST gaps and folds are rejected because a candidate must identify one instant.
 
@@ -51,36 +60,3 @@ JSON bodies are limited to 64 KiB while streaming. IDs use 1–64 ASCII letters,
 | `DELETE /api/events/:id` | `x-organizer-capability` | Deletes the event, candidates, responses and answers atomically; success 200 `{deleted:true}`, wrong capability 403 |
 
 Every candidate must be answered exactly once with `available`, `maybe`, or `unavailable`. Display names may repeat; they never identify ownership. D1 keeps capability and normalized payload hashes. Authorization, complete candidate sets and writes are checked within one batch. Competing retries cannot mix answers; a statement failure rolls the whole batch back.
-
-## Staging deployment
-
-Staging events are retained for 30 days. A daily `0 3 * * *` scheduled Worker job removes expired event graphs atomically; the organizer capability deletion endpoint remains available for immediate cleanup. Existing staging rows without a creation timestamp are assigned the migration time and are not immediately purged.
-
-The selected account is the existing Koji Todo / Voice Workbench account. Only `env.staging` enables workers.dev; preview URLs stay disabled. The deployed Worker and D1 are both named `tsunoru-staging`, with canonical app origin `https://staging.tsunoru.velengel.com`. The legacy `https://tsunoru-staging.kounakadora528.workers.dev` hostname remains a migration-only fallback until all shared links and operator runbooks use the Custom Domain and a final HTTP/browser check confirms it can be retired. The canonical and fallback values are recorded in `staging-origin.json`. Completion evidence is recorded in `docs/reports/0036-issue-11-staging-completion.md` and report 0028.
-
-The following bootstrap steps were completed for the original staging deployment and are retained as historical reference. Do not repeat them for routine updates. For a normal redeployment, inspect the existing binding, run `npm run deploy:check`, and deploy with `npx wrangler deploy --env staging`. Worker secrets are retained remotely; if a rotation is intentionally approved, use interactive `npx wrangler secret put <NAME> --env staging` and never reconstruct or commit a local secret file. Do not recreate the database or reapply the fresh-only schema.
-
-### Historical bootstrap (one time)
-
-After approval for the new remote resources:
-
-1. Create the dedicated empty DB: `npx wrangler d1 create tsunoru-staging --env staging --location apac --update-config=false`. Record the returned ID in `env.staging.d1_databases`.
-2. Inspect the target, then apply `npx wrangler d1 execute tsunoru-staging --env staging --remote --file schema.sql` **once**. Never drop/reset existing tables.
-3. Save `{ "STAGING_API_TOKEN": "<new 32-byte random hex value>" }` in ignored `secrets/staging.json`, owner-readable only. Keep the actual code in private local storage or a password manager. Do not put it in command arguments or commits.
-4. Add `GOOGLE_CLIENT_ID` to the staging vars and `ORGANIZER_SESSION_SECRET` (a new random 64-hex value) to ignored `secrets/staging.json` when enabling Google organizer auth.
-6. Run `npm run deploy:check`, then `npx wrangler deploy --env staging --secrets-file secrets/staging.json`. A new Worker accepts its first secret through `--secrets-file`; `secret put` requires the Worker to exist.
-7. Record the deployed version and check health, assets, unauthenticated 401, wrong Origin 403, cookie login, create/read/answer/retry and organizer-only results using synthetic data. Check the same browser journey at 320px and desktop separately.
-
-This pilot is for a few trusted testers with disposable data. Rate limits, retention/deletion policy for continued use, individual revocation, backup/restore and general-public readiness need the decisions in #12. Local tests and dry-run do not establish a deployed app or physical-phone behavior. Current evidence is in [report 0028](../../docs/reports/0028-staging-browser-app.md).
-
-References: [Static Assets routing](https://developers.cloudflare.com/workers/static-assets/routing/worker-script/), [D1 batch](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch), [Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/), [Wrangler deploy](https://developers.cloudflare.com/workers/wrangler/commands/deployments/), ADR 0055–0058.
-
-### Real URL smoke verification
-
-The deployed acceptance path can be rerun without printing the staging secret:
-
-```sh
-TSUNORU_STAGING_TOKEN='<64-hex staging token>' npm run verify:staging-smoke
-```
-
-The verifier defaults to `https://staging.tsunoru.velengel.com`; set `TSUNORU_STAGING_URL` to override it. It checks health, session login, event creation and public read, anonymous response and organizer response read, then deletes the generated event. A failed check exits non-zero and cleanup failures are reported. Keep the token in local secret storage or an environment manager; do not put it in shell history, arguments, logs, or files committed to Git.

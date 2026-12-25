@@ -1,3 +1,4 @@
+import { settings, outboundService } from "./identity.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,7 @@ export class FixturePool {
   async create({ bindings = {}, omit = [], database = true, initialize = true, assetsDirectory } = {}) {
     this.check();
     if (this.#disposed) throw new Error("fixture pool is already closed");
-    const values = { STAGING_API_TOKEN: STAGING_TOKEN, APP_ORIGIN, ...bindings };
+    const values = { STAGING_API_TOKEN: STAGING_TOKEN, APP_ORIGIN, ...settings, ...bindings };
     for (const key of omit) delete values[key];
     // Register ownership synchronously, before any initialization can yield.
     const mf = new Miniflare(convertV4MiniflareOptions({
@@ -57,7 +58,7 @@ export class FixturePool {
         { type: "CompiledWasm", path: fileURLToPath(new URL("../build/index_bg.wasm", import.meta.url)) },
       ],
       compatibilityDate: "2026-09-03",
-      cf: false,
+      cf: false, outboundService,
       telemetry: { enabled: false },
       bindings: values,
       d1Databases: database ? ["DB"] : [],
@@ -118,7 +119,7 @@ export class FixturePool {
 }
 
 export async function request(fixture, path, {
-  method = "GET", payload, rawBody, headers = {}, bearer = STAGING_TOKEN,
+  method = "GET", payload, rawBody, headers = {}, bearer = null,
   origin, status, contentType = "application/json", checkHeaders = true,
 } = {}) {
   const requestHeaders = new Headers(headers);

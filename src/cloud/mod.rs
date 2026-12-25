@@ -9,7 +9,11 @@ use crate::domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const CREATION_KEY: &str = "tsunoru.cloud.creation.v1";
+pub const EDIT_REVOKED: &str = "主催者がこの回答の編集を停止しました。元の回答は残っています。再送しても変更できないので、主催者に連絡してください。";
+
+pub fn creation_key(scope: &str) -> String {
+    format!("tsunoru.cloud.creation.v2.{scope}")
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +205,8 @@ pub struct ResponseRecord {
     pub event_id: String,
     pub capability: String,
     pub answer: Answer,
+    #[serde(default)]
+    pub revoked: bool,
     pub accepted: bool,
 }
 
@@ -210,21 +216,25 @@ pub trait Store {
     fn remove(&self, key: &str) -> Result<(), String>;
 }
 
-pub fn save_creation(store: &impl Store, record: &CreationRecord) -> Result<(), String> {
+pub fn save_creation(
+    store: &impl Store,
+    scope: &str,
+    record: &CreationRecord,
+) -> Result<(), String> {
     if !record.request.valid() {
         return Err("保存するイベントを確認できません。".to_owned());
     }
     // Both writes must succeed before a network request is allowed. The separate
     // organizer entry survives starting another event from the creation screen.
     store.write(
-        &organizer_key(&record.request.id),
+        &organizer_key(scope, &record.request.id),
         &record.request.organizer_capability,
     )?;
-    save(store, CREATION_KEY, record)
+    save(store, &creation_key(scope), record)
 }
 
-pub fn load_creation(store: &impl Store) -> Result<Option<CreationRecord>, String> {
-    let record: Option<CreationRecord> = load(store, CREATION_KEY)?;
+pub fn load_creation(store: &impl Store, scope: &str) -> Result<Option<CreationRecord>, String> {
+    let record: Option<CreationRecord> = load(store, &creation_key(scope))?;
     if record
         .as_ref()
         .is_some_and(|record| !record.request.valid())
@@ -251,19 +261,23 @@ pub fn load_response(store: &impl Store, event_id: &str) -> Result<Option<Respon
     Ok(record)
 }
 
-pub fn load_organizer(store: &impl Store, event_id: &str) -> Result<Option<String>, String> {
-    let key = store.read(&organizer_key(event_id))?;
+pub fn load_organizer(
+    store: &impl Store,
+    scope: &str,
+    event_id: &str,
+) -> Result<Option<String>, String> {
+    let key = store.read(&organizer_key(scope, event_id))?;
     if key.as_ref().is_some_and(|key| !valid_key(key)) {
         return Err(saved_data_error());
     }
     Ok(key)
 }
 
-fn organizer_key(event_id: &str) -> String {
-    format!("tsunoru.cloud.organizer.v1.{event_id}")
+fn organizer_key(scope: &str, event_id: &str) -> String {
+    format!("tsunoru.cloud.organizer.v2.{scope}.{event_id}")
 }
 fn response_key(event_id: &str) -> String {
-    format!("tsunoru.cloud.response.v1.{event_id}")
+    format!("tsunoru.cloud.response.v2.{event_id}")
 }
 fn saved_data_error() -> String {
     "保存していた送信内容を読み込めません。別のブラウザーで新しく送る前に、主催者へ確認してください。".to_owned()
