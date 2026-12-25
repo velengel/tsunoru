@@ -4,6 +4,21 @@ import { APP_ORIGIN, assertPublicPayload, capability, request } from "./fixtures
 
 const marker = id => createHash("sha256").update("deleted-event-link:v1\n" + id).digest("hex");
 
+export async function checkScheduledRejection(pool) {
+  const probe = await pool.create({ scheduledProbe: true });
+  const { db } = probe;
+  await db.prepare("INSERT INTO rate_limits VALUES ('private-fixture-source', 'read', 0, 1)").run();
+  await db.prepare(`CREATE TRIGGER fail_cleanup BEFORE DELETE ON rate_limits
+    BEGIN SELECT RAISE(ABORT, 'private-fixture-database-error'); END`).run();
+  assert.equal(await (await probe.fetch("/")).text(), "fixed rejection");
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM rate_limits").first()).n, 1);
+  await db.prepare("DROP TRIGGER fail_cleanup").run();
+  assert.equal(await (await probe.fetch("/")).text(), "resolved");
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM rate_limits").first()).n, 0);
+  await probe.close();
+  console.log("PASS generated scheduled promise rejects with a fixed error, no raw cause or console output, then recovers");
+}
+
 export async function checkRetention(fixture, { createEvent, event, submit, answer }) {
   const { db } = fixture;
   const read = async (id, status = 200) => (await request(fixture, "/api/events/" + id, { status })).json;
@@ -100,13 +115,14 @@ export async function checkRetention(fixture, { createEvent, event, submit, answ
   await create("rollback");
   await submit(fixture, "rollback", capability(61), answer("削除保留"), 201);
   await db.prepare(`CREATE TRIGGER stop_marker BEFORE INSERT ON deleted_event_links
-    BEGIN SELECT RAISE(ABORT, 'fixture marker failure'); END`).run();
-  await fixture.schedule();
+    BEGIN SELECT RAISE(ABORT, 'private-fixture-marker-failure'); END`).run();
+  await fixture.schedule("exception");
   assert.deepEqual(await graph("rollback"), [1, 2, 1, 2]);
   assert.equal(await retired("rollback"), null);
   await db.prepare("DROP TRIGGER stop_marker").run();
   await fixture.schedule();
   assert.deepEqual(await graph("rollback"), [0, 0, 0, 0]);
   assert.deepEqual(await retired("rollback"), { id_hash: marker("rollback") });
+  console.log("PASS scheduled outcome exception with atomic rollback, then ok after recovery");
   console.log("PASS last candidate retention, DST, pre/post cleanup, partial/legacy holds and race-safe deletion");
 }

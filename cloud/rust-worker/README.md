@@ -46,6 +46,14 @@ The canonical app origin `https://staging.tsunoru.velengel.com` is recorded in `
 
 `GET /api/events/{id}` の `deletion_eligible_at` は [削除判定](src/cleanup.rs) と同じ日時を時差付きで示す。実際に削除するのは [毎日 03:00 UTC](wrangler.toml) に予定した処理で、対象日時と一致するとは限らない。処理前なら対象日時を過ぎても閲覧・回答できる。**候補がすべて30日以上前なら、作成直後でも次の処理で消える。** 早めに消す場合は本人確認とイベント固有鍵を使って主催者が削除する。
 
+### 日次処理の失敗を確認するとき
+
+[実行履歴](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events) は Cloudflare の Workers & Pages → 対象の Worker → Settings → Trigger Events → View events で確認する。毎日 03:00 UTC の実行が記録され、結果が成功しているかを見る。記録がない場合も成功扱いにしない。新設・改名直後には反映に時間がかかる。
+
+Worker が D1 の失敗を受け取ると、[日次処理の戻り値](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/) を固定名 `tsunoru_scheduled_cleanup_failed` のエラーで拒否する。実行結果はローカルの Miniflare で `exception` になる。生の例外や対象の ID は通知に載せない。実行時間超過などはこの固定名を伴わない場合があるので、[Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) を利用中なら cron の `$workers.outcome` が `ok` 以外の記録も調べる。外部への通知は追加していない。
+
+失敗時は D1 の稼働状況・利用上限・適用済みの表を確認する。すでに成功したページを巻き戻さず、原因を取り除いてから次の実行結果と対象件数を照合する。成功しても、欠損などで保留した予定は残る。失敗と保留を区別し、調査用に回答や鍵をログへ出さない。
+
 ### 既存の試用データを切り替えるとき
 
 1. 招待制のスキーマに期限列の追加や一括更新は不要。切り替え前に旧版の作成日起点の日次処理と新版を重ねない。旧版に戻す場合も、開催前の予定を作成日で消さないよう、日次処理の再開前に判定を確認する。

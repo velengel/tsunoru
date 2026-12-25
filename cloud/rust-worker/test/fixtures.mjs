@@ -45,7 +45,8 @@ export class FixturePool {
     }
   }
 
-  async create({ bindings = {}, omit = [], database = true, initialize = true, assetsDirectory } = {}) {
+  async create({ bindings = {}, omit = [], database = true, initialize = true, assetsDirectory, scheduledProbe = false } = {}) {
+    const probeSource = scheduledProbe && await readFile(new URL("./scheduled-probe.mjs", import.meta.url), "utf8");
     this.check();
     if (this.#disposed) throw new Error("fixture pool is already closed");
     const values = { STAGING_API_TOKEN: STAGING_TOKEN, APP_ORIGIN, ...settings, ...bindings };
@@ -54,6 +55,11 @@ export class FixturePool {
     const mf = new Miniflare(convertV4MiniflareOptions({
       modulesRoot: fileURLToPath(new URL("../build/", import.meta.url)),
       modules: [
+        ...(scheduledProbe ? [{
+          type: "ESModule",
+          path: fileURLToPath(new URL("../build/test-only-probe.js", import.meta.url)),
+          contents: probeSource,
+        }] : []),
         { type: "ESModule", path: workerPath },
         { type: "CompiledWasm", path: fileURLToPath(new URL("../build/index_bg.wasm", import.meta.url)) },
       ],
@@ -89,10 +95,11 @@ export class FixturePool {
         mf.dispatchFetch(`${APP_ORIGIN}${path}`, init),
         `${init.method || "GET"} ${path}`,
       ),
-      schedule: async () => this.operation(
+      schedule: async (expected = "ok") => this.operation(
         (async () => {
           const worker = await mf.getWorker();
-          await worker.scheduled({ cron: "0 3 * * *", scheduledTime: Date.now() });
+          const result = await worker.scheduled({ cron: "0 3 * * *", scheduledTime: Date.now() });
+          assert.equal(result.outcome, expected, "scheduled cleanup outcome");
         })(),
         "scheduled cleanup",
       ),

@@ -1,5 +1,3 @@
-#![allow(unused_must_use)]
-
 mod api;
 mod cleanup;
 mod events;
@@ -194,10 +192,20 @@ async fn cleanup_expired(env: &Env, now: u64) -> Result<()> {
     cleanup::delete_due(&db, now).await
 }
 
-#[allow(unused_must_use)]
-#[event(scheduled)]
-pub async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) -> Result<()> {
-    cleanup_expired(&env, Date::now().as_millis() / 1_000).await
+// worker-macros 0.8.5 discards the scheduled handler's Result. Keep its
+// exported ABI, but reject the single awaited promise on cleanup failure.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn scheduled(
+    _event: worker_sys::ScheduledEvent,
+    env: Env,
+    _ctx: worker_sys::ScheduleContext,
+) -> js_sys::Promise {
+    js_sys::futures::future_to_promise(std::panic::AssertUnwindSafe(async move {
+        cleanup_expired(&env, Date::now().as_millis() / 1_000)
+            .await
+            .map(|()| wasm_bindgen::JsValue::UNDEFINED)
+            .map_err(|_| js_sys::Error::new("tsunoru_scheduled_cleanup_failed").into())
+    }))
 }
 
 async fn route(mut request: Request, env: Env) -> ApiResult<Response> {
