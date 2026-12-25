@@ -152,7 +152,7 @@ fn deletion_notice(event: &Event) -> Element {
         return rsx! {
             p { class:"field-help sharing-notice",
                 strong { "自動削除の対象日時は不明です。" }
-                "1日1回の処理で、候補日時より前にイベントと回答が削除される場合があります。"
+                "1日1回の自動削除があります。日時が不明でも、無期限に保存されるとは限りません。"
             }
         };
     };
@@ -408,6 +408,10 @@ pub fn CreateForm(
                     oninput: move |event| zone.set(event.value()), placeholder:"Asia/Tokyo", aria_describedby:"zone-help zone-error" }
                 p { id:"zone-help", class:"field-help", "候補は全員にこのタイムゾーンの時刻で表示します。日本なら Asia/Tokyo です。" }
                 if let Some(error) = &current_errors.time_zone { p { id:"zone-error", class:"field-error", role:"alert", "{error}" } }
+            }
+            p { class:"field-help sharing-notice",
+                "イベントと回答は最後の候補日時から30日（720時間）後に自動削除の対象になります。"
+                strong { "すべての候補が30日以上前なら、作成直後でも次の日次処理で削除されます。" }
             }
             button { class:"primary-button", r#type:"submit", disabled:busy, if busy { "保存しています…" } else { "イベントを作る" } }
         }

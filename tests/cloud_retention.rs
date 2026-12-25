@@ -21,19 +21,20 @@ fn details(deadline: Option<Value>) -> String {
 
 #[test]
 fn before_answering_compare_candidates_with_the_server_time_not_the_device_clock() {
-    let html = details(Some(json!("2027-03-01T00:00:59+05:45")));
+    let html = details(Some(json!("2027-03-31T00:01:00+05:45")));
     for text in [
         "自動削除の対象",
-        "2027年3月1日 00:00:59",
+        "2027年3月31日 00:01:00",
         "Asia/Kathmandu",
         "UTC+05:45",
         "1日1回",
-        "候補日時まで残るとは限りません",
     ] {
         assert!(html.contains(text), "missing {text}: {html}");
     }
-    let after = details(Some(json!("2027-03-01T00:01:01+05:45")));
-    assert!(!after.contains("候補日時まで残るとは限りません"));
+    assert!(!html.contains("候補日時まで残るとは限りません"));
+    // Older Workers may still return a creation-based cutoff during rollout.
+    let legacy = details(Some(json!("2027-03-01T00:00:59+05:45")));
+    assert!(legacy.contains("候補日時まで残るとは限りません"));
 }
 
 #[test]

@@ -1,6 +1,17 @@
 use dioxus::prelude::*;
 
 #[test]
+fn creation_explains_the_past_only_case_before_submit() {
+    let html = render(|| {
+        rsx! {
+            tsunoru::cloud::ui::CreateForm { busy:false, initial:None, on_submit: |_| {} }
+        }
+    });
+    assert!(html.contains("最後の候補日時から30日"));
+    assert!(html.contains("作成直後") && html.contains("次の日次処理"));
+}
+
+#[test]
 fn pending_creation_does_not_describe_an_unconfirmed_server_deadline() {
     let html = dioxus_ssr::render_element(rsx! {
         tsunoru::cloud::ui::EventDetails { event:event(), persisted:false }

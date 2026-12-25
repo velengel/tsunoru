@@ -7,6 +7,8 @@ import {
   APP_ORIGIN, ORGANIZER_TOKEN, assertPublicPayload, capability, request as dispatch, rowCounts,
 } from "./fixtures.mjs";
 
+import { checkRetention } from "./retention.mjs";
+
 // Exercise the original validation, transaction and race cases via a real login.
 function request(fixture, path, options = {}) {
   return dispatch(fixture, path, {
@@ -56,32 +58,6 @@ async function submit(fixture, id, token, payload, status) {
     assert(response.json.response_id.length > 0);
   }
   return response;
-}
-
-async function checkDeletionTime(fixture) {
-  const id = "eligibility";
-  const payload = { ...event(id), time_zone: "America/New_York" };
-  await createEvent(fixture, id, { payload });
-  const read = async () => (await dispatch(fixture, `/api/events/${id}`, { status: 200 })).json;
-  const { created_at } = await fixture.db.prepare("SELECT created_at FROM events WHERE id=?").bind(id).first();
-  const current = await read();
-  assertPublicPayload(current);
-  assert.deepEqual(Object.keys(current).sort(),
-    ["candidates", "deletion_eligible_at", "id", "name", "organizer_note", "time_zone"]);
-  assert.equal(Date.parse(current.deletion_eligible_at), (created_at + 30 * 86400 + 1) * 1000);
-
-  const setCreated = (value) => fixture.db.prepare("UPDATE events SET created_at=? WHERE id=?").bind(value, id).run();
-  for (const invalid of [0, -1, "bad", 123.5, Date.now(), Math.floor(Date.now() / 1000) + 86400]) {
-    await setCreated(invalid);
-    assert.equal((await read()).deletion_eligible_at, null);
-  }
-  // The first eligible second crosses the spring gap in New York.
-  await setCreated(Date.parse("2024-02-09T06:59:59Z") / 1000);
-  assert.equal((await read()).deletion_eligible_at, "2024-03-10T03:00:00-04:00");
-  await submit(fixture, id, capability(58), answer("日次処理前"), 201);
-  await fixture.schedule();
-  await dispatch(fixture, `/api/events/${id}`, { status: 404 });
-  console.log("PASS event deletion eligibility, offset, unknown values and access until cleanup");
 }
 
 export async function verifyStagingApi(pool) {
@@ -141,19 +117,8 @@ export async function verifyStagingApi(pool) {
 
   const retention = await pool.create();
   retention.organizer = await login(retention);
-  const retentionDb = retention.db;
-  await checkDeletionTime(retention);
-  await createEvent(retention, "retention-old");
-  await submit(retention, "retention-old", capability(59), answer("期限切れ"), 201);
-  await retentionDb.prepare("UPDATE events SET created_at=0 WHERE id='retention-old'").run();
-  await createEvent(retention, "retention-fresh");
-  await retention.schedule();
-  await request(retention, "/api/events/retention-old", { status: 404 });
-  await request(retention, "/api/events/retention-fresh", { status: 200 });
-  assert.equal((await retentionDb.prepare("SELECT COUNT(*) AS count FROM responses WHERE event_id='retention-old'").first()).count, 0);
-  await retention.schedule();
+  await checkRetention(retention, { createEvent, event, submit, answer });
   await retention.close();
-  console.log("PASS scheduled retention removes expired event graphs, preserves fresh events and is idempotent");
   await checkSessionRace(pool);
   await checkMigration(pool);
   await checkVisibility(pool);

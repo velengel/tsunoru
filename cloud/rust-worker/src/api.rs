@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use worker::wasm_bindgen::JsValue;
 
-const MAX_CANDIDATES: usize = 20;
+pub(super) const MAX_CANDIDATES: usize = 20;
 const MAX_ORGANIZER_NOTE_CHARS: usize = 500;
 
 #[derive(Deserialize)]
@@ -22,8 +22,8 @@ struct NewEvent {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Candidate {
-    id: String,
+pub(super) struct Candidate {
+    pub(super) id: String,
     local_date: String,
     local_time: String,
 }
@@ -56,16 +56,21 @@ struct PublicEvent {
     name: String,
 }
 
-#[derive(Deserialize)]
-struct EventMetadata {
-    id: String,
-    name: String,
-    organizer_note: Option<String>,
-    time_zone: String,
-    created_at: Option<String>,
+pub(super) fn creation_hash(
+    id: &str,
+    name: &str,
+    note: &Option<String>,
+    zone: &str,
+    candidates: &[Candidate],
+) -> Option<String> {
+    let normalized = serde_json::to_string(&(id, name, note, zone, candidates)).ok()?;
+    Some(hash(&normalized))
 }
 
-fn datetime_valid(candidate: &Candidate, time_zone: Tz) -> bool {
+pub(super) fn candidate_instant(
+    candidate: &Candidate,
+    time_zone: Tz,
+) -> Option<chrono::DateTime<Tz>> {
     let date = &candidate.local_date;
     let time = &candidate.local_time;
     if date.len() != 10
@@ -85,21 +90,20 @@ fn datetime_valid(candidate: &Candidate, time_zone: Tz) -> bool {
             }
         })
     {
-        return false;
+        return None;
     }
     let (Ok(date), Ok(time)) = (
         NaiveDate::parse_from_str(date, "%Y-%m-%d"),
         NaiveTime::parse_from_str(time, "%H:%M"),
     ) else {
-        return false;
+        return None;
     };
     // Tz uses its bundled IANA rules; chrono::Local would use JS Date on wasm
     // and silently choose an instant for missing or ambiguous wall-clock times.
-    date.year() >= 1
-        && time_zone
-            .from_local_datetime(&date.and_time(time))
-            .single()
-            .is_some()
+    if date.year() < 1 {
+        return None;
+    }
+    time_zone.from_local_datetime(&date.and_time(time)).single()
 }
 
 pub(super) async fn create_event(
@@ -139,7 +143,7 @@ pub(super) async fn create_event(
         candidate.local_date = candidate.local_date.trim().to_owned();
         candidate.local_time = candidate.local_time.trim().to_owned();
         if !identifier_valid(&candidate.id)
-            || !datetime_valid(candidate, time_zone)
+            || candidate_instant(candidate, time_zone).is_none()
             || !local_datetimes.insert((candidate.local_date.clone(), candidate.local_time.clone()))
         {
             return Err(ApiError::invalid());
@@ -149,16 +153,14 @@ pub(super) async fn create_event(
         return Err(ApiError::invalid());
     }
     let capability_hash = hash(&input.organizer_capability);
-    let payload_hash = hash(
-        &serde_json::to_string(&(
-            &input.id,
-            &input.name,
-            &input.organizer_note,
-            &input.time_zone,
-            &input.candidates,
-        ))
-        .map_err(|_| ApiError::invalid())?,
-    );
+    let payload_hash = creation_hash(
+        &input.id,
+        &input.name,
+        &input.organizer_note,
+        &input.time_zone,
+        &input.candidates,
+    )
+    .ok_or(ApiError::invalid())?;
     let candidates = serde_json::to_string(&input.candidates).map_err(|_| ApiError::invalid())?;
     let db = env.d1("DB")?;
     // changes() refers to the immediately preceding statement in this atomic batch.
@@ -191,30 +193,17 @@ pub(super) async fn create_event(
 
 pub(super) async fn get_event(id: &str, env: &Env) -> ApiResult<Response> {
     let db = env.d1("DB")?;
-    let event: EventMetadata = db
-        .prepare("SELECT id,name,organizer_note,time_zone,
-                  CASE WHEN typeof(created_at)='integer' THEN CAST(created_at AS TEXT) END AS created_at
-                  FROM events WHERE id=?1 AND owner_hash IS NOT NULL")
-        .bind(&[id.into()])?
-        .first(None)
+    let event = cleanup::event_for_display(&db, id)
         .await?
         .ok_or(ApiError::new(404, "event_not_found"))?;
-    let candidates: Vec<Candidate> = db
-        .prepare("SELECT id,local_date,local_time FROM candidates WHERE event_id=?1 AND EXISTS(SELECT 1 FROM events WHERE id=?1 AND owner_hash IS NOT NULL) ORDER BY id")
-        .bind(&[id.into()])?
-        .all()
-        .await?
-        .results()?;
-    let deletion_eligible_at = cleanup::deletion_eligible_at(
-        event.created_at.as_deref(),
-        &event.time_zone,
-        Date::now().as_millis() / 1_000,
-    );
+    let deletion_eligible_at = event
+        .deadline(Date::now().as_millis() / 1_000)
+        .map(|instant| instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
     json_response(
         200,
         &json!({
             "id": event.id, "name": event.name, "organizer_note": event.organizer_note,
-            "time_zone": event.time_zone, "candidates": candidates,
+            "time_zone": event.time_zone, "candidates": event.candidates,
             "deletion_eligible_at": deletion_eligible_at,
         }),
     )
